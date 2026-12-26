@@ -655,6 +655,32 @@ impl Executor {
                 remove_session_env(&key);
             }
         }
+        if internal_respawn && crate::managed::callback_installed() {
+            // Restore spilled attributes before VarTable imports its structured
+            // flags, then overlay the private shell-variable snapshot.
+            if let Some(state_path) = raw_env.remove(crate::invocation::RESPAWN_STATE_FILE_ENV_KEY) {
+                remove_session_env(crate::invocation::RESPAWN_STATE_FILE_ENV_KEY);
+                if let Ok(bytes) = std::fs::read(&state_path) {
+                    let _ = std::fs::remove_file(&state_path);
+                    if let Some(entries) = crate::invocation::decode_respawn_state_entries(&bytes) {
+                        for (key, value) in entries {
+                            session_env.borrow_mut().graft_inherited(&key, &value);
+                            raw_env.insert(key, value);
+                        }
+                    }
+                }
+            }
+            let variables: Vec<(String, String)> = raw_env.iter()
+                .filter_map(|(key, value)| key.strip_prefix("__RUBASH_JOB_VAR_")
+                    .map(|name| (name.to_string(), value.clone())))
+                .collect();
+            for (name, value) in variables {
+                let carrier = format!("__RUBASH_JOB_VAR_{name}");
+                raw_env.remove(&carrier);
+                remove_session_env(&carrier);
+                raw_env.insert(name, value);
+            }
+        }
         // rubash#3965 (captain graft of #4010): a validated respawn's
         // environ is the parent's minted state transport, its user
         // values already in stored spelling — import those verbatim
@@ -866,6 +892,27 @@ impl Executor {
             None
         };
 
+        // Managed jobs carry private functions separately from the
+        // native BASH_FUNC environment, which is subject to the launch guard.
+        // The fork snapshot already contains the parent's export attributes.
+        if internal_respawn && crate::managed::callback_installed() {
+            let functions: Vec<(String, String)> = env_vars
+                .iter()
+                .filter_map(|(key, value)| {
+                    key.strip_prefix("__RUBASH_JOB_FUNC_")
+                        .map(|name| (name.to_string(), value.clone()))
+                })
+                .collect();
+            for (name, value) in functions {
+                let carrier = format!("__RUBASH_JOB_FUNC_{name}");
+                env_vars.remove(&carrier);
+                remove_session_env(&carrier);
+                let env_name = exported_function_env_name(&name);
+                let value = crate::executor::env_helpers::entry_encode_imported_env_value(&env_name, &value);
+                env_vars.insert(env_name, value);
+            }
+        }
+
         let (mut imported_functions, imported_function_def_infos, failed_function_imports) =
             import_exported_functions_from_env(&env_vars);
         if let Some(prev) = saved_extglob_gate {
@@ -875,8 +922,10 @@ impl Executor {
         // shows as `declare -fx` and re-exports to grandchildren
         // (rubash#1275). The import stripped the BASH_FUNC_* env entry
         // but never recorded the attribute.
-        for name in imported_functions.keys() {
-            mark_env_name(&mut env_vars, EXPORTED_FUNCTIONS, name);
+        if !(internal_respawn && crate::managed::callback_installed()) {
+            for name in imported_functions.keys() {
+                mark_env_name(&mut env_vars, EXPORTED_FUNCTIONS, name);
+            }
         }
         // GNU variables.c import refusals report under the shell's
         // invocation name, split by failure class (rubash#2728): a

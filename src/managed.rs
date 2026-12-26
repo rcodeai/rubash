@@ -27,9 +27,12 @@ pub enum Kind {
 
 type Callback = dyn Fn(Kind, &str, &[String], &Path) -> bool + Send + Sync + 'static;
 type DenialNotifier = dyn Fn() + Send + Sync + 'static;
+type JobLauncher = dyn Fn() -> std::io::Result<std::io::PipeReader> + Send + Sync + 'static;
 
 static CALLBACK: OnceLock<Box<Callback>> = OnceLock::new();
 static DENIAL_NOTIFIER: OnceLock<Box<DenialNotifier>> = OnceLock::new();
+static JOB_LAUNCHER: OnceLock<Box<JobLauncher>> = OnceLock::new();
+static SCRATCH_DIRECTORY: OnceLock<std::path::PathBuf> = OnceLock::new();
 static STARTUP: AtomicBool = AtomicBool::new(false);
 static DENIED: AtomicBool = AtomicBool::new(false);
 static NOTIFIED: AtomicBool = AtomicBool::new(false);
@@ -58,6 +61,69 @@ pub fn active() -> bool {
 /// the two phases.
 pub fn callback_installed() -> bool {
     CALLBACK.get().is_some()
+}
+
+/// Install the host's authenticated launcher for internal shell jobs.
+pub fn install_job_launcher(
+    launcher: impl Fn() -> std::io::Result<std::io::PipeReader> + Send + Sync + 'static,
+) -> Result<(), String> {
+    JOB_LAUNCHER.set(Box::new(launcher))
+        .map_err(|_| "managed job launcher is already installed".to_string())
+}
+
+/// Prepare an authenticated bootstrap pipe for an internal shell job.
+pub fn prepare_job() -> std::io::Result<std::io::PipeReader> {
+    let launcher = JOB_LAUNCHER.get().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::PermissionDenied, "managed job launcher is not installed")
+    })?;
+    launcher()
+}
+
+/// Capture the trusted process temporary directory before managed input runs.
+pub fn capture_scratch_directory() -> std::io::Result<()> {
+    let path = std::env::temp_dir().canonicalize()?;
+    if !path.is_dir() {
+        return Err(std::io::Error::new(std::io::ErrorKind::NotFound, "managed scratch directory is not a directory"));
+    }
+    import_scratch_directory(path)
+}
+
+/// Export the trusted scratch directory for an authenticated child.
+pub fn export_scratch_directory() -> std::io::Result<std::path::PathBuf> {
+    SCRATCH_DIRECTORY.get().cloned().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::PermissionDenied, "managed scratch directory is not installed")
+    })
+}
+
+/// Install the scratch directory supplied by the authenticated parent.
+pub fn import_scratch_directory(path: std::path::PathBuf) -> std::io::Result<()> {
+    SCRATCH_DIRECTORY.set(path).map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::AlreadyExists, "managed scratch directory is already installed")
+    })
+}
+
+/// Export the trusted external-launch environment for an authenticated child.
+pub fn export_launch_environment() -> Result<Vec<(String, String)>, String> {
+    crate::executor::export_managed_launch_environment()
+}
+
+/// Restore the trusted external-launch environment in an authenticated child.
+pub fn import_launch_environment(entries: Vec<(String, String)>) -> Result<(), String> {
+    crate::executor::import_managed_launch_environment(entries)
+}
+
+/// Run an authenticated internal job using the ordinary Rubash CLI driver.
+pub fn run_job(args: Vec<std::ffi::OsString>) -> i32 {
+    if !callback_installed() || JOB_LAUNCHER.get().is_none()
+        || export_launch_environment().is_err() || SCRATCH_DIRECTORY.get().is_none()
+    {
+        return 1;
+    }
+    let args: Result<Vec<String>, _> = args.into_iter().map(|arg| arg.into_string()).collect();
+    match args {
+        Ok(args) if !args.is_empty() => crate::cli_driver::run_managed_job(args),
+        _ => 1,
+    }
 }
 
 /// Install the process-wide authorization callback.

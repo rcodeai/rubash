@@ -3,7 +3,9 @@ mod fd_helpers;
 mod redirects;
 
 use crate::executor::*;
-use fd_helpers::{dup_process_std_handle, CoprocStderrForwardTarget, CoprocStderrPlan};
+use fd_helpers::{
+    dup_process_std_handle, CoprocChildStdio, CoprocStderrForwardTarget, CoprocStderrPlan,
+};
 
 impl Executor {
     /// Allocate a coproc pipe fd the way GNU exposes it: the parent keeps
@@ -367,20 +369,22 @@ impl Executor {
             // GNU's forked child inherits the closed fd; /dev/null is
             // the spawn-level equivalent — writes can neither block on
             // a dead reader nor kill the writer with SIGPIPE.
-            return CoprocStderrPlan::Direct(Stdio::null());
+            return CoprocStderrPlan::Direct(CoprocChildStdio::Null);
         }
 
         match self.fd_table.write_endpoint(2) {
-            None | Some(FdWriteEndpoint::Stderr) => CoprocStderrPlan::Direct(Stdio::inherit()),
+            None | Some(FdWriteEndpoint::Stderr) => {
+                CoprocStderrPlan::Direct(CoprocChildStdio::Inherit(2))
+            }
             Some(FdWriteEndpoint::Stdout) => match dup_process_std_handle(1) {
-                Some(file) => CoprocStderrPlan::Direct(Stdio::from(file)),
+                Some(file) => CoprocStderrPlan::Direct(CoprocChildStdio::File(file)),
                 None => CoprocStderrPlan::Forward(CoprocStderrForwardTarget::Stdout),
             },
             Some(FdWriteEndpoint::File(file_fd)) => {
                 match crate::fd::duplicate_handle_inheritable(file_fd.handle) {
-                    Ok(handle) => {
-                        CoprocStderrPlan::Direct(Stdio::from(crate::fd::handle_to_file(handle)))
-                    }
+                    Ok(handle) => CoprocStderrPlan::Direct(CoprocChildStdio::File(
+                        crate::fd::handle_to_file(handle),
+                    )),
                     Err(_) => CoprocStderrPlan::Forward(CoprocStderrForwardTarget::File(
                         file_fd.path.clone(),
                     )),
@@ -391,27 +395,31 @@ impl Executor {
             }
             Some(FdWriteEndpoint::CoprocStdin { fd, .. }) => {
                 match crate::fd::duplicate_handle_inheritable(fd.handle) {
-                    Ok(handle) => {
-                        CoprocStderrPlan::Direct(Stdio::from(crate::fd::handle_to_file(handle)))
-                    }
+                    Ok(handle) => CoprocStderrPlan::Direct(CoprocChildStdio::File(
+                        crate::fd::handle_to_file(handle),
+                    )),
                     // The pre-#1882 resolution fell through to inherit
                     // when this dup failed; keep that floor.
-                    Err(_) => CoprocStderrPlan::Direct(Stdio::inherit()),
+                    Err(_) => CoprocStderrPlan::Direct(CoprocChildStdio::Inherit(2)),
                 }
             }
             // rubash#1898: fd 2 bound to /dev/full — the child's
             // stderr writes are absorbed (the ENOSPC profile cannot
             // cross the spawn boundary; the in-shell faces carry it).
-            Some(FdWriteEndpoint::FullDevice) => CoprocStderrPlan::Direct(Stdio::null()),
+            Some(FdWriteEndpoint::FullDevice) => CoprocStderrPlan::Direct(CoprocChildStdio::Null),
             // rubash#2042: fd 2 bound to a 0644-class synthetic /proc
             // content entry — same boundary: the EINVAL write profile
             // cannot cross into the child's handle; writes absorb.
-            Some(FdWriteEndpoint::ProcContentWrite) => CoprocStderrPlan::Direct(Stdio::null()),
+            Some(FdWriteEndpoint::ProcContentWrite) => {
+                CoprocStderrPlan::Direct(CoprocChildStdio::Null)
+            }
             // rubash#2385: fd 2 bound to a complementary channel end
             // — same boundary: the in-memory queue cannot cross the
             // spawn boundary; the child's stderr writes absorb (the
             // in-shell fd-2 faces append to the queue exactly).
-            Some(FdWriteEndpoint::PipeChannel(_)) => CoprocStderrPlan::Direct(Stdio::null()),
+            Some(FdWriteEndpoint::PipeChannel(_)) => {
+                CoprocStderrPlan::Direct(CoprocChildStdio::Null)
+            }
         }
     }
 }

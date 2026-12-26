@@ -101,6 +101,7 @@ pub(crate) use external_backend::ExternalCommandBackend;
 mod external_file_builtins;
 mod external_finish;
 mod external_inner;
+pub(crate) use external_inner::{export_managed_launch_environment, import_managed_launch_environment};
 mod external_redirects;
 mod external_setup;
 pub(crate) mod fd_table;

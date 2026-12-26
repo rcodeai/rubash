@@ -6,6 +6,7 @@ mod fd_delivery;
 mod fd_setup;
 mod guards_diag;
 mod launch_environment;
+pub(crate) use launch_environment::{export_managed_launch_environment, import_managed_launch_environment};
 
 use guards_diag::*;
 

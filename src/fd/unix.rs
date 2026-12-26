@@ -1416,9 +1416,8 @@ pub fn spawn_whitelisted(spec: &WhitelistedSpawn) -> std::io::Result<SpawnedChil
         use std::os::unix::process::CommandExt;
         cmd.pre_exec(move || {
             for &fd in &extras {
-                // The child keeps these at their own numbers; dup2 onto self
-                // clears CLOEXEC, which is the inheritable-duplicate effect.
-                if libc::dup2(fd, fd) < 0 {
+                let flags = libc::fcntl(fd, libc::F_GETFD);
+                if flags < 0 || libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) < 0 {
                     return Err(std::io::Error::last_os_error());
                 }
             }

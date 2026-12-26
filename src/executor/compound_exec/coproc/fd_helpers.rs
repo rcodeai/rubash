@@ -13,10 +13,87 @@ pub(super) enum CoprocStderrForwardTarget {
 pub(super) enum CoprocStderrPlan {
     /// The child holds the resolved endpoint itself (GNU fork model):
     /// its diagnostics survive this shell's exit.
-    Direct(std::process::Stdio),
+    Direct(CoprocChildStdio),
     /// Pipe + forwarder transport, kept for endpoints with no portable
     /// child handle (process-substitution carrier) and dup failures.
     Forward(CoprocStderrForwardTarget),
+}
+
+/// One child-stdio disposition resolved by the coproc redirect walk.
+/// The legacy `Command` route turns it into a `Stdio`; the Windows
+/// managed route keeps the endpoint alive and passes its HANDLE to the
+/// explicit handle-list spawn, which arms inheritance only for the
+/// CreateProcessW call.
+pub(super) enum CoprocChildStdio {
+    Null,
+    Inherit(u32),
+    PipeReader(std::io::PipeReader),
+    PipeWriter(std::io::PipeWriter),
+    File(std::fs::File),
+    Redirect(crate::fd::RedirectFile),
+}
+
+impl CoprocChildStdio {
+    pub(super) fn into_stdio(self) -> Stdio {
+        match self {
+            CoprocChildStdio::Null => Stdio::null(),
+            CoprocChildStdio::Inherit(fd) => {
+                let _ = fd;
+                Stdio::inherit()
+            }
+            CoprocChildStdio::PipeReader(reader) => Stdio::from(reader),
+            CoprocChildStdio::PipeWriter(writer) => Stdio::from(writer),
+            CoprocChildStdio::File(file) => Stdio::from(file),
+            CoprocChildStdio::Redirect(file) => file.into_stdio(),
+        }
+    }
+
+    /// Yield the HANDLE for the Windows `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`
+    /// spawn, keeping the owning endpoint in `sources` for the caller to
+    /// close once the child has spawned. The handle is left
+    /// non-inheritable here; `spawn_whitelisted` arms it for the single
+    /// CreateProcessW call and clears it immediately afterwards.
+    #[cfg(windows)]
+    pub(super) fn into_child_handle(
+        self,
+        sources: &mut Vec<CoprocChildStdio>,
+    ) -> std::io::Result<crate::fd::HANDLE> {
+        let owned = match self {
+            CoprocChildStdio::Null => {
+                let handle = crate::fd::open_null_device()?;
+                CoprocChildStdio::File(crate::fd::handle_to_file(handle))
+            }
+            CoprocChildStdio::Inherit(fd) => {
+                let source = crate::fd::process_std_handle(fd);
+                let handle = if source == 0 || source == -1 {
+                    crate::fd::open_null_device()?
+                } else {
+                    crate::fd::duplicate_handle(source)?
+                };
+                CoprocChildStdio::File(crate::fd::handle_to_file(handle))
+            }
+            other => other,
+        };
+        let handle = match &owned {
+            CoprocChildStdio::PipeReader(reader) => {
+                use std::os::windows::io::AsRawHandle as _;
+                reader.as_raw_handle() as crate::fd::HANDLE
+            }
+            CoprocChildStdio::PipeWriter(writer) => {
+                use std::os::windows::io::AsRawHandle as _;
+                writer.as_raw_handle() as crate::fd::HANDLE
+            }
+            CoprocChildStdio::File(file) => {
+                use std::os::windows::io::AsRawHandle as _;
+                file.as_raw_handle() as crate::fd::HANDLE
+            }
+            CoprocChildStdio::Redirect(file) => file.as_raw(),
+            CoprocChildStdio::Null | CoprocChildStdio::Inherit(_) => unreachable!(),
+        };
+        let _ = crate::fd::clear_handle_inheritance(handle);
+        sources.push(owned);
+        Ok(handle)
+    }
 }
 
 /// Duplicate one of this process's std descriptors (0/1/2) into an
@@ -47,11 +124,11 @@ impl CoprocFdSpec {
         })
     }
 
-    pub(super) fn into_stdio(self) -> Stdio {
+    pub(super) fn into_child_stdio(self) -> CoprocChildStdio {
         match self {
-            CoprocFdSpec::Null => Stdio::null(),
-            CoprocFdSpec::Pipe(writer) => Stdio::from(writer),
-            CoprocFdSpec::File(file) => file.into_stdio(),
+            CoprocFdSpec::Null => CoprocChildStdio::Null,
+            CoprocFdSpec::Pipe(writer) => CoprocChildStdio::PipeWriter(writer),
+            CoprocFdSpec::File(file) => CoprocChildStdio::Redirect(file),
         }
     }
 }
@@ -86,13 +163,13 @@ pub(super) fn write_coproc_redirect_diagnostic(spec: &CoprocFdSpec, text: &str) 
 /// binding, which outranks the coproc pipe reader (the same
 /// precedence the Proceed path applies to the real child).
 pub(super) fn coproc_doomed_stdin(
-    body_stdin: Option<std::process::Stdio>,
-    stdin_override: Option<std::process::Stdio>,
+    body_stdin: Option<CoprocChildStdio>,
+    stdin_override: Option<CoprocChildStdio>,
     stdin_reader: std::io::PipeReader,
-) -> std::process::Stdio {
+) -> CoprocChildStdio {
     body_stdin
         .or(stdin_override)
-        .unwrap_or_else(|| std::process::Stdio::from(stdin_reader))
+        .unwrap_or(CoprocChildStdio::PipeReader(stdin_reader))
 }
 
 /// rubash#4170: a coproc list entry's open failure is a
@@ -364,12 +441,18 @@ pub(super) enum CoprocRedirectOutcome {
     /// backing the child's fd>=3 bindings (the caller closes them
     /// once the spawn settles), the env pairs naming them for a
     /// respawned child, and the (dup, fd) pairs a direct-route
-    /// caller pins onto the child's raw fds.
+    /// caller pins onto the child's raw fds. The resolved child
+    /// stdio travels here so each spawn backend can install it on
+    /// either a `Command` or an explicit handle-list spawn; stderr
+    /// is None when the caller's initial fd-2 plan is unchanged.
     Proceed {
         displaced_writer: Option<std::io::PipeWriter>,
         fd_dups: Vec<crate::fd::HANDLE>,
         fd_env: Vec<(String, String)>,
         fd_pins: Vec<(crate::fd::HANDLE, u32)>,
+        child_stdin: CoprocChildStdio,
+        child_stdout: CoprocChildStdio,
+        child_stderr: Option<CoprocChildStdio>,
     },
     /// A redirect was declined after its diagnostic was reported
     /// (rubash#1644 `2>&word`; rubash#4170 for the disposition).
@@ -388,14 +471,14 @@ pub(super) enum CoprocRedirectOutcome {
     /// the coproc pipe reader), so the pipe's read end lives
     /// exactly as long as GNU's failing child does.
     Declined {
-        child_stdout: std::process::Stdio,
-        child_stdin: std::process::Stdio,
+        child_stdout: CoprocChildStdio,
+        child_stdin: CoprocChildStdio,
         displaced_writer: Option<std::io::PipeWriter>,
     },
 }
 
 pub(super) fn forward_coproc_stderr(
-    mut stderr: std::process::ChildStderr,
+    mut stderr: impl std::io::Read,
     mut target: CoprocStderrForwardTarget,
 ) -> Result<(), std::io::Error> {
     // Forwarding into a closed stdout/stderr pipe must end this thread

@@ -31,11 +31,23 @@ impl Executor {
     /// command line / a single argv entry. The child removes the file after
     /// reading it (rubash::invocation::materialize_command_file).
     pub(in crate::executor) fn respawn_command_temp_path(&self) -> Result<PathBuf, ExecuteError> {
-        self.shell_temp_path("rubash-respawn-cmd", ".sh")
+        self.respawn_temp_path("rubash-respawn-cmd", ".sh")
     }
 
     pub(in crate::executor) fn respawn_state_temp_path(&self) -> Result<PathBuf, ExecuteError> {
-        self.shell_temp_path("rubash-respawn-state", ".bin")
+        self.respawn_temp_path("rubash-respawn-state", ".bin")
+    }
+
+    fn respawn_temp_path(&self, prefix: &str, suffix: &str) -> Result<PathBuf, ExecuteError> {
+        if crate::managed::callback_installed() {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+            let mut dir = crate::managed::export_scratch_directory()?;
+            let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+            dir.push(format!("{prefix}-{}-{sequence}{suffix}", std::process::id()));
+            return Ok(dir);
+        }
+        self.shell_temp_path(prefix, suffix)
     }
 
     /// rubash#2356: move oversized respawn-environment entries out of
@@ -204,15 +216,14 @@ impl Executor {
         {
             use std::io::Write;
             use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-            let mut file = fs::OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                // CWE-377: request owner-only at creation so the
-                // file never exists, even briefly, with the ambient
-                // 0666 & ~umask mode a bare create would give it.
-                .mode(0o600)
-                .open(path)?;
+            let mut options = fs::OpenOptions::new();
+            options.write(true).mode(0o600);
+            if crate::managed::callback_installed() {
+                options.create_new(true);
+            } else {
+                options.create(true).truncate(true);
+            }
+            let mut file = options.open(path)?;
             // The creation mode is still masked by the session
             // umask (umask 777 yields 000), and `.mode` does not
             // apply to a pre-existing file, so pin the bits to
@@ -224,7 +235,13 @@ impl Executor {
         }
         #[cfg(not(unix))]
         {
-            fs::write(path, bytes)
+            if crate::managed::callback_installed() {
+                use std::io::Write;
+                let mut file = fs::OpenOptions::new().write(true).create_new(true).open(path)?;
+                file.write_all(bytes)
+            } else {
+                fs::write(path, bytes)
+            }
         }
     }
 

@@ -6,6 +6,62 @@ use super::super::{encode_root_line_spans, first_leaf_command_line};
 use super::fd_helpers::*;
 use crate::executor::*;
 
+#[cfg(not(windows))]
+use super::super::transport::ManagedJobBootstrap as CoprocBootstrap;
+
+#[cfg(windows)]
+struct CoprocBootstrap {
+    handle: crate::fd::HANDLE,
+}
+
+#[cfg(windows)]
+impl CoprocBootstrap {
+    /// Keep the authenticated bootstrap pipe non-inheritable until the
+    /// handle-list spawn arms it for exactly one child.
+    fn new() -> std::io::Result<Self> {
+        let reader = crate::managed::prepare_job()?;
+        use std::os::windows::io::IntoRawHandle as _;
+        let handle = reader.into_raw_handle() as crate::fd::HANDLE;
+        let _ = crate::fd::clear_handle_inheritance(handle);
+        Ok(Self { handle })
+    }
+
+    fn handle(&self) -> crate::fd::HANDLE {
+        self.handle
+    }
+}
+
+#[cfg(windows)]
+impl Drop for CoprocBootstrap {
+    fn drop(&mut self) {
+        crate::fd::close_handle(self.handle);
+    }
+}
+
+enum CoprocStderrInput {
+    Child(std::process::ChildStderr),
+    #[cfg(windows)]
+    Pipe(std::io::PipeReader),
+}
+
+impl std::io::Read for CoprocStderrInput {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            CoprocStderrInput::Child(stderr) => std::io::Read::read(stderr, buf),
+            #[cfg(windows)]
+            CoprocStderrInput::Pipe(pipe) => std::io::Read::read(pipe, buf),
+        }
+    }
+}
+
+fn spawn_legacy_coproc_child(
+    child: &mut std::process::Command,
+) -> std::io::Result<(crate::fd::SpawnedChild, Option<CoprocStderrInput>)> {
+    let mut child_proc = crate::fault_injection::spawn_command(child)?;
+    let stderr = child_proc.stderr.take().map(CoprocStderrInput::Child);
+    Ok((crate::fd::SpawnedChild::from(child_proc), stderr))
+}
+
 impl Executor {
     pub(in crate::executor) fn execute_coproc_command(
         &mut self,
@@ -55,10 +111,15 @@ impl Executor {
             array_name = name_text.to_string();
         }
         use std::process::{Command, Stdio};
-        let exe = test_rubash_binary_from_env()
-            .or_else(test_rubash_binary_from_current_exe)
-            .or_else(|| std::env::current_exe().ok())
-            .unwrap_or_else(|| "rubash".into());
+        let managed = crate::managed::active();
+        let exe = if managed {
+            std::env::current_exe()?
+        } else {
+            test_rubash_binary_from_env()
+                .or_else(test_rubash_binary_from_current_exe)
+                .or_else(|| std::env::current_exe().ok())
+                .unwrap_or_else(|| "rubash".into())
+        };
 
         // rubash#1584: a simple-command coproc that the planner
         // admits spawns the program itself as the coproc process;
@@ -68,16 +129,12 @@ impl Executor {
         // differ (an external child gets the ordinary external
         // environment, not the shell-state snapshot a `rubash -c`
         // child re-imports).
-        let direct_plan = self.plan_direct_coproc_command(cmd, coproc_cmd);
-        if crate::managed::active() {
-            let Some((program, argv)) = &direct_plan else {
-                eprintln!(
-                    "{}managed shell cannot respawn a coproc body",
-                    self.diagnostic_prefix()
-                );
-                self.exit_code = 1;
-                return Ok(());
-            };
+        let direct_plan = if managed && command_has_redirect(cmd) {
+            None
+        } else {
+            self.plan_direct_coproc_command(cmd, coproc_cmd)
+        };
+        if let (true, Some((program, argv))) = (managed, &direct_plan) {
             let exec_name = crate::executor::path::spawn_exec_name(
                 &argv[0],
                 program,
@@ -98,6 +155,15 @@ impl Executor {
                 return Err(ExecuteError::HostCancelled);
             }
         }
+        let bootstrap = if managed && direct_plan.is_none() {
+            Some(CoprocBootstrap::new()?)
+        } else {
+            None
+        };
+        #[cfg(windows)]
+        let windows_whitelisted = bootstrap.is_some();
+        #[cfg(not(windows))]
+        let windows_whitelisted = false;
         // rubash#2356: byte size of the respawn argv, for the
         // state-channel spill's aggregate budget (the respawn route
         // gathers its environment into a Vec first — see the
@@ -130,6 +196,32 @@ impl Executor {
             command.args(&argv[1..]);
             self.apply_external_environment(&CommandNode::new(), &mut command, program);
             command
+        } else if bootstrap.is_some() {
+            let mut source = if let Some(body) = &coproc_cmd.body {
+                let mut source = format!("{{ {}", bash_command_sequence_text(body));
+                push_command_separator(&mut source);
+                source.push('}');
+                source
+            } else {
+                let mut metadata = coproc_cmd.word_metadata.clone();
+                if let Some(meta) = metadata.first_mut() {
+                    if meta.raw == meta.value && Self::coproc_head_word_needs_quote(&meta.value) {
+                        meta.raw = format!("\"{}\"", meta.value);
+                    }
+                }
+                command_words_source_text(&coproc_cmd.words, &metadata)
+            };
+            append_source_redirects(&mut source, cmd);
+            respawn_argv_bytes += source.len();
+            let mut child = Command::new(&exe);
+            #[cfg(not(windows))]
+            if let Some(bootstrap) = &bootstrap {
+                child
+                    .arg("--rcode-private-shell-job")
+                    .arg(bootstrap.handle().to_string());
+            }
+            child.arg("-c").arg(source);
+            child
         } else if let Some(body) = &coproc_cmd.body {
             // Compound command body: coproc [NAME] { body; } or ( body )
             let body_text = bash_command_sequence_text(body);
@@ -207,7 +299,16 @@ impl Executor {
         // it exactly as they layered over the inherited block. The direct
         // route already composed its whole block at construction.
         if direct_plan.is_none() {
-            self.apply_session_env_base(&mut child);
+            if managed {
+                child.env_clear();
+                for (key, value) in self.compose_child_environment() {
+                    if !super::super::transport::is_private_respawn_key(&key) {
+                        child.env(key, value);
+                    }
+                }
+            } else {
+                self.apply_session_env_base(&mut child);
+            }
         }
 
         // The env snapshot and the rubash-child state keys below are
@@ -240,7 +341,15 @@ impl Executor {
             // longer carries; the coproc fork (execute_cmd.c coproc_getfd
             // -> make_child) inherits the parent's attributes whole.
             for (key, value) in self.env_vars_snapshot() {
-                if !key.starts_with("__RUBASH_") || rubash_spawn_inherited_state(&key) {
+                if managed {
+                    if super::super::transport::is_private_respawn_key(&key) {
+                        if rubash_spawn_inherited_state(&key) {
+                            env_entries.push((key, value));
+                        }
+                    } else {
+                        env_entries.push((format!("__RUBASH_JOB_VAR_{key}"), value));
+                    }
+                } else if !key.starts_with("__RUBASH_") || rubash_spawn_inherited_state(&key) {
                     env_entries.push((key, value));
                 }
             }
@@ -263,15 +372,9 @@ impl Executor {
                     env_entries.push((key.clone(), value.clone()));
                 }
             }
-            // GNU coproc forks (execute_cmd.c coproc_getfd -> make_child), so the
-            // coprocess shell inherits the parent's FULL function table — not
-            // just `export -f` names. A DEBUG trap installed before the coproc
-            // (e.g. oh-my-bash's bash-preexec `__bp_preexec_invoke_exec`) fires
-            // inside the child and must resolve (unixwin/rubash#441). Ship a
-            // snapshot as BASH_FUNC_name%% entries: the child's Executor::new
-            // imports them as functions and strips the carrier keys, so the
-            // entries never surface as variables and never leak back into the
-            // parent's table (the parent keeps its own functions untouched).
+            // A coproc inherits the complete function table, including private
+            // functions. Managed children carry that table separately from the
+            // guarded native BASH_FUNC environment.
             for (name, body) in self.shell_state.functions.iter() {
                 if !is_exportable_function_name(name) {
                     continue;
@@ -282,8 +385,13 @@ impl Executor {
                     .get(name)
                     .map(|info| info.def_redirects.as_slice())
                     .unwrap_or(&[]);
+                let key = if managed {
+                    format!("__RUBASH_JOB_FUNC_{name}")
+                } else {
+                    exported_function_env_name(name)
+                };
                 env_entries.push((
-                    exported_function_env_name(name),
+                    key,
                     exported_function_env_value(&body.commands, def_redirects),
                 ));
             }
@@ -420,7 +528,7 @@ impl Executor {
         {
             // rubash#4170: the pipe reader is handed to
             // apply_coproc_redirects, which owns the child's fd-0
-            // disposition (the Proceed path binds it as the
+            // disposition (the Proceed outcome carries it as the
             // default stdin; a Declined walk returns it in the
             // outcome so the stillborn child holds the read end
             // for exactly its own lifetime, like GNU's child).
@@ -433,16 +541,19 @@ impl Executor {
             // the child directly; only the process-substitution carrier
             // (a rendezvous path, no portable child handle) keeps the
             // forwarding thread.
-            let coproc_stderr_target = match self.coproc_stderr_plan() {
-                CoprocStderrPlan::Direct(stdio) => {
-                    child.stderr(stdio);
-                    None
-                }
-                CoprocStderrPlan::Forward(target) => {
-                    child.stderr(Stdio::piped());
-                    Some(target)
-                }
+            let (mut direct_stderr, coproc_stderr_target) = match self.coproc_stderr_plan() {
+                CoprocStderrPlan::Direct(io) => (Some(io), None),
+                CoprocStderrPlan::Forward(target) => (None, Some(target)),
             };
+            #[cfg(windows)]
+            if windows_whitelisted {
+                if let Some(CoprocChildStdio::File(file)) = direct_stderr.as_ref() {
+                    use std::os::windows::io::AsRawHandle as _;
+                    let _ = crate::fd::clear_handle_inheritance(
+                        file.as_raw_handle() as crate::fd::HANDLE,
+                    );
+                }
+            }
             // rubash#4170 (GNU execute_cmd.c:2546 + :2592): the
             // coproc child's own redirect failure is the CHILD's
             // exit status (reaped by `wait` as 1); the launch
@@ -451,9 +562,15 @@ impl Executor {
             // (The rubash#846 inverted-exit convention governs a
             // coproc's status as a pipeline stage, not the launch
             // statement.)
+            let empty_redirects = CommandNode::new();
+            let redirect_command = if bootstrap.is_some() { &empty_redirects } else { cmd };
+            let mut pending_stdio: Option<(
+                CoprocChildStdio,
+                CoprocChildStdio,
+                Option<CoprocChildStdio>,
+            )> = None;
             let displaced_stdout_writer = match self.apply_coproc_redirects(
-                cmd,
-                &mut child,
+                redirect_command,
                 stdin_reader,
                 stdout_writer,
                 &coproc_stderr_target,
@@ -463,6 +580,9 @@ impl Executor {
                     fd_dups,
                     fd_env,
                     fd_pins,
+                    child_stdin,
+                    child_stdout,
+                    child_stderr,
                 }) => {
                     // rubash#2200: a respawned child learns its
                     // numbered-fd bindings from the env pairs (its
@@ -496,6 +616,13 @@ impl Executor {
                         let _ = &fd_pins;
                     }
                     coproc_fd_dups = fd_dups;
+                    #[cfg(windows)]
+                    if windows_whitelisted {
+                        for &dup in &coproc_fd_dups {
+                            let _ = crate::fd::clear_handle_inheritance(dup);
+                        }
+                    }
+                    pending_stdio = Some((child_stdin, child_stdout, child_stderr));
                     displaced_writer
                 }
                 Ok(CoprocRedirectOutcome::Declined {
@@ -537,9 +664,10 @@ impl Executor {
                     // death bookkeeping retires the coproc.
                     let mut doomed = Command::new(&exe);
                     doomed.arg("-c").arg("exit 1");
-                    doomed.stdin(child_stdin);
-                    doomed.stdout(child_stdout);
+                    doomed.stdin(child_stdin.into_stdio());
+                    doomed.stdout(child_stdout.into_stdio());
                     child = doomed;
+                    direct_stderr = None;
                     displaced_writer
                 }
                 Err(error) => {
@@ -549,6 +677,22 @@ impl Executor {
                     return Err(error);
                 }
             };
+            if !windows_whitelisted {
+                if let Some((child_stdin, child_stdout, child_stderr_override)) =
+                    pending_stdio.take()
+                {
+                    if let Some(stderr) = direct_stderr.take() {
+                        child.stderr(stderr.into_stdio());
+                    } else {
+                        child.stderr(Stdio::piped());
+                    }
+                    child.stdout(child_stdout.into_stdio());
+                    if let Some(stderr) = child_stderr_override {
+                        child.stderr(stderr.into_stdio());
+                    }
+                    child.stdin(child_stdin.into_stdio());
+                }
+            }
             // rubash#1632: a coproc-level `>file`/`>>file` (or `>&-`)
             // displaced the pipe writer from the child's stdout. GNU
             // binds the trailing redirect list to the INNER command
@@ -655,7 +799,23 @@ impl Executor {
                 }
                 coproc_fd_dups.push(proof_fd);
             }
-            suppress_orphan_console(&mut child);
+            #[cfg(unix)]
+            if let Some(bootstrap) = &bootstrap {
+                let fd = bootstrap.handle();
+                unsafe {
+                    use std::os::unix::process::CommandExt as _;
+                    child.pre_exec(move || {
+                        let flags = libc::fcntl(fd, libc::F_GETFD);
+                        if flags < 0 || libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) < 0 {
+                            return Err(std::io::Error::last_os_error());
+                        }
+                        Ok(())
+                    });
+                }
+            }
+            if !windows_whitelisted {
+                suppress_orphan_console(&mut child);
+            }
             self.stamp_spawn_cwd(&mut child);
             // rubash#2356: spill + apply the gathered respawn
             // environment (see the gather at the construction site).
@@ -663,8 +823,36 @@ impl Executor {
             // the ordinary external environment from construction.
             let mut state_temp: Option<PathBuf> = None;
             if direct_plan.is_none() {
+                if managed {
+                    let mut effective: std::collections::BTreeMap<String, String> = child
+                        .get_envs()
+                        .filter_map(|(key, value)| {
+                            value.map(|value| {
+                                (
+                                    key.to_string_lossy().into_owned(),
+                                    value.to_string_lossy().into_owned(),
+                                )
+                            })
+                        })
+                        .collect();
+                    effective.extend(env_entries.iter().cloned());
+                    let effective: Vec<_> = effective.into_iter().collect();
+                    if let Err(error) = self.managed_guard_launch_environment(&effective) {
+                        for handle in coproc_fd_dups {
+                            crate::fd::close_handle(handle);
+                        }
+                        return Err(error);
+                    }
+                }
+                let native_bytes = if managed {
+                    child.get_envs().filter_map(|(key, value)| {
+                        value.map(|value| key.len() + value.len() + 2)
+                    }).sum()
+                } else {
+                    0
+                };
                 let (entries, temp) =
-                    self.spill_respawn_env_entries(env_entries, respawn_argv_bytes);
+                    self.spill_respawn_env_entries(env_entries, respawn_argv_bytes + native_bytes);
                 state_temp = temp;
                 for (key, value) in entries {
                     // rubash#3965 (captain graft of #4010): this arm is the
@@ -678,6 +866,28 @@ impl Executor {
                     // UNSET instead of carrying its byte.
                     child.env(key, value);
                 }
+                if managed {
+                    let effective: Vec<_> = child
+                        .get_envs()
+                        .filter_map(|(key, value)| {
+                            value.map(|value| {
+                                (
+                                    key.to_string_lossy().into_owned(),
+                                    value.to_string_lossy().into_owned(),
+                                )
+                            })
+                        })
+                        .collect();
+                    if let Err(error) = self.managed_guard_launch_environment(&effective) {
+                        for handle in coproc_fd_dups {
+                            crate::fd::close_handle(handle);
+                        }
+                        if let Some(path) = &state_temp {
+                            let _ = fs::remove_file(path);
+                        }
+                        return Err(error);
+                    }
+                }
             }
             // rubash#3219: a coproc child born inside an in-process
             // fork region takes the region's recorded ulimit pairs at
@@ -688,13 +898,96 @@ impl Executor {
             if direct_plan.is_some() {
                 self.managed_guard_cleared_command_environment(&child)?;
             }
-            match crate::fault_injection::spawn_command(&mut child) {
-                Ok(mut child_proc) => {
+            #[cfg(windows)]
+            let spawn_result: std::io::Result<(
+                crate::fd::SpawnedChild,
+                Option<CoprocStderrInput>,
+            )> = if windows_whitelisted {
+                (|| {
+                    debug_assert!(
+                        direct_plan.is_none(),
+                        "Windows coproc always takes the respawn route"
+                    );
+                    let bootstrap = bootstrap
+                        .as_ref()
+                        .expect("windows coproc bootstrap must be present");
+                    let (child_stdin, child_stdout, stderr_override) = pending_stdio
+                        .take()
+                        .expect("managed coproc redirects must proceed");
+                    let direct = direct_stderr.take();
+                    let (stderr_io, stderr_forward_reader) = if let Some(stderr) = stderr_override
+                    {
+                        drop(direct);
+                        (stderr, None)
+                    } else if let Some(stderr) = direct {
+                        (stderr, None)
+                    } else {
+                        let (reader, writer) = std::io::pipe()?;
+                        (CoprocChildStdio::PipeWriter(writer), Some(reader))
+                    };
+                    let mut sources: Vec<CoprocChildStdio> = Vec::new();
+                    let stdin_handle = child_stdin.into_child_handle(&mut sources)?;
+                    let stdout_handle = child_stdout.into_child_handle(&mut sources)?;
+                    let stderr_handle = stderr_io.into_child_handle(&mut sources)?;
+                    let bootstrap_handle = bootstrap.handle();
+                    let mut args: Vec<String> = child
+                        .get_args()
+                        .map(|arg| arg.to_string_lossy().into_owned())
+                        .collect();
+                    args.insert(0, bootstrap_handle.to_string());
+                    args.insert(0, "--rcode-private-shell-job".to_string());
+                    // Windows coprocs always take the respawn route
+                    // (direct_plan is None), so apply_session_env_base
+                    // called Command::env_clear and then seeded every
+                    // session variable explicitly; every later state entry
+                    // also went through Command::env. get_envs therefore
+                    // enumerates the complete block — no implicit inherited
+                    // environment is being dropped here.
+                    let env: Vec<(String, String)> = child
+                        .get_envs()
+                        .filter_map(|(name, value)| {
+                            value.map(|value| {
+                                (
+                                    name.to_string_lossy().into_owned(),
+                                    value.to_string_lossy().into_owned(),
+                                )
+                            })
+                        })
+                        .collect();
+                    let mut extra_handles = coproc_fd_dups.clone();
+                    extra_handles.push(bootstrap_handle);
+                    let spec = crate::fd::WhitelistedSpawn {
+                        program: std::path::PathBuf::from(child.get_program().to_os_string()),
+                        args,
+                        env,
+                        std_handles: [stdin_handle, stdout_handle, stderr_handle],
+                        extra_handles,
+                        cwd: child.get_current_dir().map(std::path::Path::to_path_buf),
+                        cwd_anchor_fd: None,
+                        new_process_group: false,
+                    };
+                    let child_proc = crate::fault_injection::maybe_inject_spawn_error()
+                        .and_then(|()| crate::fd::spawn_whitelisted(&spec))?;
+                    drop(sources);
+                    Ok((
+                        child_proc,
+                        stderr_forward_reader.map(CoprocStderrInput::Pipe),
+                    ))
+                })()
+            } else {
+                spawn_legacy_coproc_child(&mut child)
+            };
+            #[cfg(not(windows))]
+            let spawn_result = spawn_legacy_coproc_child(&mut child);
+            match spawn_result {
+                Ok((spawned_child, stderr_input)) => {
                     // Rubash does not expose real coproc file descriptors yet,
                     // but keep the parent ends until after spawn so stdio uses
                     // the correct pipe direction on all hosts.
-                    let pid = child_proc.id();
-                    adopt_orphan_console(pid);
+                    let pid = spawned_child.id();
+                    if !windows_whitelisted {
+                        adopt_orphan_console(pid);
+                    }
                     // rubash#1632/#4008: settle the displaced stdout
                     // writer — on Unix the child holds its own copy
                     // (pre_exec) and the parent's copy closes here;
@@ -710,19 +1003,22 @@ impl Executor {
                     #[cfg(not(unix))]
                     match (hold_until_child_exit, displaced_stdout_writer) {
                         (true, Some(writer)) => {
-                            Self::hold_coproc_writer_until_child_exit(&child_proc, writer);
+                            Self::hold_coproc_writer_until_child_exit(
+                                spawned_child.process_handle(),
+                                writer,
+                            );
                         }
                         (_, writer) => drop(writer),
                     }
                     if let Some(target) = coproc_stderr_target {
-                        if let Some(stderr) = child_proc.stderr.take() {
-                            let forwarder =
-                                std::thread::spawn(|| forward_coproc_stderr(stderr, target));
+                        if let Some(input) = stderr_input {
+                            let forwarder = std::thread::spawn(move || {
+                                forward_coproc_stderr(input, target)
+                            });
                             self.coproc_stderr_forwarders.insert(pid, forwarder);
                         }
                     }
-                    self.background_children
-                        .insert(pid, crate::fd::SpawnedChild::from(child_proc));
+                    self.background_children.insert(pid, spawned_child);
                     let job_control = !crate::managed::active()
                         && crate::builtins::set::shell_option_enabled(
                             &self.shell_state.env_vars,
@@ -1015,17 +1311,15 @@ impl Executor {
     /// the retired-later drop never delivered.
     #[cfg(not(unix))]
     fn hold_coproc_writer_until_child_exit(
-        child: &std::process::Child,
+        child: crate::fd::HANDLE,
         writer: std::io::PipeWriter,
     ) {
-        use std::os::windows::io::AsRawHandle as _;
         fn wait_process_exit(h: crate::fd::HANDLE) {
             use windows_sys::Win32::System::Threading::WaitForSingleObject;
 
             unsafe { WaitForSingleObject(crate::win32_ffi::sys_handle(h), u32::MAX) };
         }
-        let raw = child.as_raw_handle() as crate::fd::HANDLE;
-        let Ok(watch) = crate::fd::duplicate_handle(raw) else {
+        let Ok(watch) = crate::fd::duplicate_handle(child) else {
             // No watch possible — drop now; an early EOF beats the
             // retirement-lifetime hold this replaced.
             return;

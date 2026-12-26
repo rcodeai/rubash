@@ -4,6 +4,17 @@ use std::sync::OnceLock;
 
 static TRUSTED_ENVIRONMENT: OnceLock<HashMap<String, String>> = OnceLock::new();
 
+pub(crate) fn export_managed_launch_environment() -> Result<Vec<(String, String)>, String> {
+    TRUSTED_ENVIRONMENT.get()
+        .map(|env| env.iter().map(|(key, value)| (key.clone(), value.clone())).collect())
+        .ok_or_else(|| "managed launch environment is not captured".to_string())
+}
+
+pub(crate) fn import_managed_launch_environment(entries: Vec<(String, String)>) -> Result<(), String> {
+    TRUSTED_ENVIRONMENT.set(entries.into_iter().collect())
+        .map_err(|_| "managed launch environment is already captured".to_string())
+}
+
 fn tracked(name: &str) -> bool {
     let name = name.to_ascii_uppercase();
     name.starts_with("LD_")

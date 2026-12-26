@@ -438,6 +438,9 @@ impl Executor {
     pub(in crate::executor::compound_exec) fn background_prelude_function_entries(
         &self,
     ) -> Vec<(&String, &FunctionBody)> {
+        if crate::managed::active() {
+            return Vec::new();
+        }
         let env_carried = self.env_carried_function_exports();
         self.shell_state
             .functions

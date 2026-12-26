@@ -2,6 +2,10 @@
 //!
 //! This crate provides a complete implementation of a POSIX-compatible shell.
 
+extern crate self as rubash;
+
+#[doc(hidden)]
+pub mod cli_driver;
 #[cfg(feature = "alloc-counter")]
 pub mod alloc_counter;
 pub mod api;

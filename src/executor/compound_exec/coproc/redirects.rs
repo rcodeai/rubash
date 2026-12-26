@@ -13,7 +13,6 @@ impl Executor {
     pub(super) fn apply_coproc_redirects(
         &mut self,
         cmd: &CommandNode,
-        child: &mut Command,
         stdin_reader: std::io::PipeReader,
         stdout_writer: std::io::PipeWriter,
         stderr_forward: &Option<CoprocStderrForwardTarget>,
@@ -34,29 +33,14 @@ impl Executor {
         // would change blocking behavior. When the body wins,
         // it outranks redirect_in (GNU left-to-right order: the
         // last fd-0 redirect wins).
-        let mut body_stdin: Option<std::process::Stdio> = None;
+        let mut body_stdin: Option<CoprocChildStdio> = None;
         if let Some(text) = self.coproc_stdin_body(cmd) {
             use std::io::Write as _;
             if let Ok((reader, mut writer)) = std::io::pipe() {
                 std::thread::spawn(move || {
                     let _ = writer.write_all(text.as_bytes());
                 });
-                #[cfg(windows)]
-                {
-                    use std::os::windows::io::{FromRawHandle as _, IntoRawHandle as _};
-                    let handle = reader.into_raw_handle();
-                    body_stdin = Some(std::process::Stdio::from(unsafe {
-                        std::fs::File::from_raw_handle(handle)
-                    }));
-                }
-                #[cfg(unix)]
-                {
-                    use std::os::unix::io::{FromRawFd as _, IntoRawFd as _};
-                    let fd = reader.into_raw_fd();
-                    body_stdin = Some(std::process::Stdio::from(unsafe {
-                        std::fs::File::from_raw_fd(fd)
-                    }));
-                }
+                body_stdin = Some(CoprocChildStdio::PipeReader(reader));
             }
         }
         // rubash#4170: the fd-0 disposition the walk reaches —
@@ -64,7 +48,7 @@ impl Executor {
         // child at the Proceed end (or handed to the stillborn
         // child on a Declined return), with the precedence
         // body > redirect_in > coproc pipe reader.
-        let mut stdin_override: Option<Stdio> = None;
+        let mut stdin_override: Option<CoprocChildStdio> = None;
         if body_stdin.is_none() {
             if let Some(redirect) = &cmd.redirect_in {
                 if redirect.fd.unwrap_or(0) == 0 {
@@ -79,7 +63,7 @@ impl Executor {
                     if let Some((name, message, _)) = self.redirect_word_expansion_error(redirect) {
                         eprintln!("{}{}: {}", self.error_prefix(), name, message);
                         return Ok(CoprocRedirectOutcome::Declined {
-                            child_stdout: CoprocFdSpec::Pipe(stdout_writer).into_stdio(),
+                            child_stdout: CoprocFdSpec::Pipe(stdout_writer).into_child_stdio(),
                             child_stdin: coproc_doomed_stdin(
                                 body_stdin,
                                 stdin_override,
@@ -90,7 +74,7 @@ impl Executor {
                     }
                     let target = self.expand_redirect_target(redirect);
                     if is_closed_redirect_target(&target) {
-                        stdin_override = Some(Stdio::null());
+                        stdin_override = Some(CoprocChildStdio::Null);
                     } else if redirect_target_fd(&target).is_none() {
                         let file = match self.open_input_redirect(&target) {
                             Ok(file) => file,
@@ -101,7 +85,7 @@ impl Executor {
                                     crate::posix_errors::message(&error)
                                 );
                                 return Ok(CoprocRedirectOutcome::Declined {
-                                    child_stdout: CoprocFdSpec::Pipe(stdout_writer).into_stdio(),
+                                    child_stdout: CoprocFdSpec::Pipe(stdout_writer).into_child_stdio(),
                                     child_stdin: coproc_doomed_stdin(
                                         body_stdin,
                                         stdin_override,
@@ -111,7 +95,7 @@ impl Executor {
                                 });
                             }
                         };
-                        stdin_override = Some(Stdio::from(file));
+                        stdin_override = Some(CoprocChildStdio::Redirect(file));
                     }
                 }
             }
@@ -153,10 +137,11 @@ impl Executor {
         let mut out_spec = CoprocFdSpec::Pipe(stdout_writer);
         let mut displaced_writer: Option<std::io::PipeWriter> = None;
         // The child's stderr target, for dup resolution only: the
-        // caller has already set child.stderr (the direct endpoint
-        // or the forwarder's pipe), so this spec mirrors where
-        // stderr WOULD go; it is applied to the child only when an
-        // err redirect touches fd 2.
+        // caller has already planned the child's initial fd 2 (the
+        // direct endpoint or the forwarder's pipe), so this spec
+        // mirrors where stderr WOULD go; the returned stderr override
+        // is applied to the child only when an err redirect touches
+        // fd 2.
         let mut err_spec = match stderr_forward {
             Some(CoprocStderrForwardTarget::Stdout) => {
                 CoprocFdSpec::File(dup_coproc_process_fd(1)?)
@@ -268,7 +253,7 @@ impl Executor {
                     &format!("{}{}: {}\n", self.error_prefix(), name, message),
                 );
                 return Ok(CoprocRedirectOutcome::Declined {
-                    child_stdout: out_spec.into_stdio(),
+                    child_stdout: out_spec.into_child_stdio(),
                     child_stdin: coproc_doomed_stdin(body_stdin, stdin_override, stdin_reader),
                     displaced_writer,
                 });
@@ -283,7 +268,7 @@ impl Executor {
                         &self.error_prefix(),
                     ) else {
                         return Ok(CoprocRedirectOutcome::Declined {
-                            child_stdout: out_spec.into_stdio(),
+                            child_stdout: out_spec.into_child_stdio(),
                             child_stdin: coproc_doomed_stdin(
                                 body_stdin,
                                 stdin_override,
@@ -350,7 +335,7 @@ impl Executor {
                         &self.error_prefix(),
                     ) else {
                         return Ok(CoprocRedirectOutcome::Declined {
-                            child_stdout: out_spec.into_stdio(),
+                            child_stdout: out_spec.into_child_stdio(),
                             child_stdin: coproc_doomed_stdin(
                                 body_stdin,
                                 stdin_override,
@@ -393,7 +378,7 @@ impl Executor {
                         &self.error_prefix(),
                     ) else {
                         return Ok(CoprocRedirectOutcome::Declined {
-                            child_stdout: out_spec.into_stdio(),
+                            child_stdout: out_spec.into_child_stdio(),
                             child_stdin: coproc_doomed_stdin(
                                 body_stdin,
                                 stdin_override,
@@ -424,7 +409,7 @@ impl Executor {
                         &self.error_prefix(),
                     ) else {
                         return Ok(CoprocRedirectOutcome::Declined {
-                            child_stdout: out_spec.into_stdio(),
+                            child_stdout: out_spec.into_child_stdio(),
                             child_stdin: coproc_doomed_stdin(
                                 body_stdin,
                                 stdin_override,
@@ -494,7 +479,7 @@ impl Executor {
                                 ),
                             );
                             return Ok(CoprocRedirectOutcome::Declined {
-                                child_stdout: out_spec.into_stdio(),
+                                child_stdout: out_spec.into_child_stdio(),
                                 child_stdin: coproc_doomed_stdin(
                                     body_stdin,
                                     stdin_override,
@@ -631,7 +616,7 @@ impl Executor {
                             &self.error_prefix(),
                         ) else {
                             return Ok(CoprocRedirectOutcome::Declined {
-                                child_stdout: out_spec.into_stdio(),
+                                child_stdout: out_spec.into_child_stdio(),
                                 child_stdin: coproc_doomed_stdin(
                                     body_stdin,
                                     stdin_override,
@@ -673,7 +658,7 @@ impl Executor {
                             &format!("{}{}: ambiguous redirect\n", self.error_prefix(), raw_word),
                         );
                         return Ok(CoprocRedirectOutcome::Declined {
-                            child_stdout: out_spec.into_stdio(),
+                            child_stdout: out_spec.into_child_stdio(),
                             child_stdin: coproc_doomed_stdin(
                                 body_stdin,
                                 stdin_override,
@@ -709,7 +694,7 @@ impl Executor {
                                 ),
                             );
                             return Ok(CoprocRedirectOutcome::Declined {
-                                child_stdout: out_spec.into_stdio(),
+                                child_stdout: out_spec.into_child_stdio(),
                                 child_stdin: coproc_doomed_stdin(
                                     body_stdin,
                                     stdin_override,
@@ -774,7 +759,7 @@ impl Executor {
                             // A later fd-0 redirect decides stdin;
                             // this dup binds nothing.
                         } else if is_closed_redirect_target(&target) {
-                            stdin_override = Some(Stdio::null());
+                            stdin_override = Some(CoprocChildStdio::Null);
                             body_stdin = None;
                         } else if let Some((source_fd, move_source)) =
                             redirect_target_fd_and_move(&target)
@@ -790,7 +775,11 @@ impl Executor {
                                     Some(CoprocFdBinding::File { file, .. }) => {
                                         crate::fd::duplicate_handle_inheritable(file.handle)
                                             .ok()
-                                            .map(|dup| Stdio::from(crate::fd::handle_to_file(dup)))
+                                            .map(|dup| {
+                                                CoprocChildStdio::File(crate::fd::handle_to_file(
+                                                    dup,
+                                                ))
+                                            })
                                     }
                                     _ => None,
                                 };
@@ -810,7 +799,7 @@ impl Executor {
                                         ),
                                     );
                                     return Ok(CoprocRedirectOutcome::Declined {
-                                        child_stdout: out_spec.into_stdio(),
+                                        child_stdout: out_spec.into_child_stdio(),
                                         child_stdin: coproc_doomed_stdin(
                                             body_stdin,
                                             stdin_override,
@@ -842,7 +831,7 @@ impl Executor {
                                 &self.error_prefix(),
                             ) else {
                                 return Ok(CoprocRedirectOutcome::Declined {
-                                    child_stdout: out_spec.into_stdio(),
+                                    child_stdout: out_spec.into_child_stdio(),
                                     child_stdin: coproc_doomed_stdin(
                                         body_stdin,
                                         stdin_override,
@@ -897,7 +886,7 @@ impl Executor {
                             &self.error_prefix(),
                         ) else {
                             return Ok(CoprocRedirectOutcome::Declined {
-                                child_stdout: out_spec.into_stdio(),
+                                child_stdout: out_spec.into_child_stdio(),
                                 child_stdin: coproc_doomed_stdin(
                                     body_stdin,
                                     stdin_override,
@@ -963,10 +952,8 @@ impl Executor {
             fd_pins.push((dup, *fd));
             fd_dups.push(dup);
         }
-        child.stdout(out_spec.into_stdio());
-        if err_touched {
-            child.stderr(err_spec.into_stdio());
-        }
+        let child_stdout = out_spec.into_child_stdio();
+        let child_stderr = err_touched.then(|| err_spec.into_child_stdio());
 
         // The fd-0 disposition tracked above: a memory body
         // outranks a redirect_in binding, which outranks the
@@ -974,17 +961,18 @@ impl Executor {
         // parent's write end stays registered as ${COPROC[1]},
         // useless but present when a body took fd 0, like GNU's
         // rebound pipe end).
-        if let Some(stdio) = body_stdin.or(stdin_override) {
-            child.stdin(stdio);
-        } else {
-            child.stdin(stdin_reader);
-        }
+        let child_stdin = body_stdin
+            .or(stdin_override)
+            .unwrap_or(CoprocChildStdio::PipeReader(stdin_reader));
 
         Ok(CoprocRedirectOutcome::Proceed {
             displaced_writer,
             fd_dups,
             fd_env,
             fd_pins,
+            child_stdin,
+            child_stdout,
+            child_stderr,
         })
     }
 

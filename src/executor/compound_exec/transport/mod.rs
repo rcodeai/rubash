@@ -10,6 +10,42 @@ pub(in crate::executor) use span_and_binary::{
 pub(crate) use span_and_binary::{
     test_rubash_binary_from_current_exe, test_rubash_binary_from_env,
 };
+pub(super) struct ManagedJobBootstrap {
+    handle: crate::fd::HANDLE,
+}
+
+impl ManagedJobBootstrap {
+    pub(super) fn new() -> std::io::Result<Self> {
+        let reader = crate::managed::prepare_job()?;
+        #[cfg(unix)]
+        let handle = {
+            use std::os::unix::io::AsRawFd;
+            crate::fd::duplicate_handle_cloexec(reader.as_raw_fd())?
+        };
+        #[cfg(windows)]
+        let handle = {
+            use std::os::windows::io::AsRawHandle;
+            crate::fd::duplicate_handle_inheritable(reader.as_raw_handle() as crate::fd::HANDLE)?
+        };
+        Ok(Self { handle })
+    }
+
+    pub(super) fn handle(&self) -> crate::fd::HANDLE {
+        self.handle
+    }
+}
+
+impl Drop for ManagedJobBootstrap {
+    fn drop(&mut self) {
+        crate::fd::close_handle(self.handle);
+    }
+}
+pub(super) fn is_private_respawn_key(key: &str) -> bool {
+    key.get(..9)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("__RUBASH_"))
+}
+
+
 
 /// GNU background/coproc children are forks (execute_cmd.c
 /// execute_in_subshell / make_child): the subshell inherits every variable

@@ -304,8 +304,12 @@ impl Executor {
         // the previous job's cached target path (GNU execute_cmd.c:2823
         // `execute_connection` '&', redir.c:298 `redirection_expand`).
         self.clear_command_expansion_memos();
-        let (stdio, consumed, mut captured_pipe_writer) =
-            self.resolve_background_stdio(&background_command.command);
+        let (stdio, consumed, mut captured_pipe_writer) = if crate::managed::active() {
+            let (stdio, _, captured) = self.resolve_background_stdio(&CommandNode::new());
+            (stdio, vec![false; background_command.command.redirects.len()], captured)
+        } else {
+            self.resolve_background_stdio(&background_command.command)
+        };
         // rubash#809: GNU executes a background SIMPLE command as fork+exec —
         // execute_connection '&' (execute_cmd.c:5562+) forks, and the async
         // child's execute_simple_command ends in shell_execve for an external,
@@ -484,13 +488,6 @@ impl Executor {
                 Err(error) => return Err(error.into()),
             }
         }
-        if crate::managed::active() {
-            let _ = self.write_default_stderr(
-                b"managed shell cannot respawn a background command body\n",
-            );
-            self.exit_code = 1;
-            return Ok(());
-        }
         // rubash#4474: GNU's async path does not wrap a body that IS a
         // pipeline in a second subshell — execute_async_command forks each
         // member off the main shell, and $! names the LAST member
@@ -618,10 +615,19 @@ impl Executor {
         #[cfg(unix)]
         let respawn_proof =
             crate::fd::mint_respawn_proof(&crate::signals::new_background_wrapper_nonce());
-        let exe = test_rubash_binary_from_env()
-            .or_else(test_rubash_binary_from_current_exe)
-            .or_else(|| std::env::current_exe().ok())
-            .unwrap_or_else(|| "rubash".into());
+        let bootstrap = if crate::managed::active() {
+            Some(super::transport::ManagedJobBootstrap::new()?)
+        } else {
+            None
+        };
+        let exe = if bootstrap.is_some() {
+            std::env::current_exe()?
+        } else {
+            test_rubash_binary_from_env()
+                .or_else(test_rubash_binary_from_current_exe)
+                .or_else(|| std::env::current_exe().ok())
+                .unwrap_or_else(|| "rubash".into())
+        };
         // Environment block for the child: this session's environment view
         // (rubash#4205: its own writes over the inherited block, never a
         // sibling session's) merged with the shell's env_vars (same filter
@@ -635,10 +641,20 @@ impl Executor {
         // classification. Explicit stamps inserted after this merge
         // (SHELL_PID, the spawner stamp, the trap reset table, ...)
         // are unaffected.
-        let mut env_map: std::collections::BTreeMap<String, String> = self
-            .session_env_pairs()
+        let base_env = if crate::managed::active() {
+            self.compose_child_environment()
+        } else {
+            self.session_env_pairs()
+        };
+        let mut env_map: std::collections::BTreeMap<String, String> = base_env
             .into_iter()
-            .filter(|(key, _)| !key.starts_with("__RUBASH_") || rubash_spawn_inherited_state(key))
+            .filter(|(key, _)| {
+                if crate::managed::active() {
+                    !super::transport::is_private_respawn_key(key)
+                } else {
+                    !key.starts_with("__RUBASH_") || rubash_spawn_inherited_state(key)
+                }
+            })
             .collect();
         // rubash#3932: the wrapper child replays the GNU face its payload
         // carries — a simple command rides the forked async child's
@@ -681,8 +697,33 @@ impl Executor {
         // literally as the key (arrayfunc.c:408 bind_assoc_variable) — no
         // unbound check of the expanded key ever runs.
         for (key, value) in self.env_vars_snapshot() {
-            if !key.starts_with("__RUBASH_") || rubash_spawn_inherited_state(&key) {
+            if crate::managed::active() {
+                if super::transport::is_private_respawn_key(&key) {
+                    if rubash_spawn_inherited_state(&key) {
+                        env_map.insert(key, value);
+                    }
+                } else {
+                    env_map.insert(format!("__RUBASH_JOB_VAR_{key}"), value);
+                }
+            } else if !key.starts_with("__RUBASH_") || rubash_spawn_inherited_state(&key) {
                 env_map.insert(key, value);
+            }
+        }
+        if crate::managed::active() {
+            for (name, body) in self.shell_state.functions.iter() {
+                if !is_exportable_function_name(name) {
+                    continue;
+                }
+                let redirects = self
+                    .shell_state
+                    .function_def_infos
+                    .get(name)
+                    .map(|info| info.def_redirects.as_slice())
+                    .unwrap_or(&[]);
+                env_map.insert(
+                    format!("__RUBASH_JOB_FUNC_{name}"),
+                    exported_function_env_value(&body.commands, redirects),
+                );
             }
         }
         // POSIX 2.11 (Signals and Error Handling): caught traps reset to
@@ -1076,6 +1117,11 @@ impl Executor {
                 ),
             );
         }
+        if let Some(bootstrap) = &bootstrap {
+            spawn_args.insert(0, bootstrap.handle().to_string());
+            spawn_args.insert(0, "--rcode-private-shell-job".to_string());
+        }
+
 
         // GNU forks the async subshell: the child's fd table is a copy of the
         // parent's. std::process::Command cannot express a per-spawn handle
@@ -1359,6 +1405,10 @@ impl Executor {
             extra_handles.push(proof_fd);
             owned_handles.push(proof_fd);
         }
+        if let Some(bootstrap) = &bootstrap {
+            extra_handles.push(bootstrap.handle());
+        }
+
 
         // rubash#2356: the composed environment itself is a state
         // channel — the fork-context stamp and the attribute lists
@@ -1369,8 +1419,40 @@ impl Executor {
         // spawn; the child's import splices them back.
         let argv_bytes =
             exe.as_os_str().len() + spawn_args.iter().map(|arg| arg.len() + 1).sum::<usize>();
-        let (env_entries, state_temp) =
-            self.spill_respawn_env_entries(env_map.into_iter().collect(), argv_bytes);
+        let env_entries: Vec<_> = env_map.into_iter().collect();
+        if let Err(error) = self.managed_guard_launch_environment(&env_entries) {
+            for h in owned_handles {
+                crate::fd::close_handle(h);
+            }
+            if let Some(path) = &respawn_temp {
+                let _ = fs::remove_file(path);
+            }
+            return Err(error);
+        }
+        let (env_entries, state_temp) = if crate::managed::active() {
+            let (transport, mut native): (Vec<_>, Vec<_>) = env_entries
+                .into_iter()
+                .partition(|(key, _)| super::transport::is_private_respawn_key(key));
+            let native_bytes = native.iter().map(|(key, value)| key.len() + value.len() + 2).sum::<usize>();
+            let (transport, temp) =
+                self.spill_respawn_env_entries(transport, argv_bytes + native_bytes);
+            native.extend(transport);
+            (native, temp)
+        } else {
+            self.spill_respawn_env_entries(env_entries, argv_bytes)
+        };
+        if let Err(error) = self.managed_guard_launch_environment(&env_entries) {
+            for h in owned_handles {
+                crate::fd::close_handle(h);
+            }
+            if let Some(path) = &respawn_temp {
+                let _ = fs::remove_file(path);
+            }
+            if let Some(path) = &state_temp {
+                let _ = fs::remove_file(path);
+            }
+            return Err(error);
+        }
         // rubash#3268 (e): when the session cwd no longer resolves,
         // the spec's anchor fd lets the spawner fchdir the child into
         // the session's inode (fd::spawn_whitelisted) instead of
@@ -1425,7 +1507,8 @@ impl Executor {
             crate::executor::shell_options::register_background_capture_writer(pid);
         }
         self.background_children.insert(pid, child);
-        let job_control = self.shell_state.env_vars.shell_option_enabled("monitor");
+        let job_control = !crate::managed::active()
+            && self.shell_state.env_vars.shell_option_enabled("monitor");
         let job_id = self.shell_state.job_table.register_process_with_stages(
             pid,
             display_source.clone(),

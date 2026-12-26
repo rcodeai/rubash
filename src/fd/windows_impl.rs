@@ -1928,6 +1928,15 @@ pub fn duplicate_handle_for_stdio(h: HANDLE) -> std::io::Result<HANDLE> {
     duplicate_handle_inheritable(h)
 }
 
+/// Clear `HANDLE_FLAG_INHERIT` on an owned handle so it cannot ride an
+/// unrelated general-inheritance spawn before a handle-list spawn arms it.
+pub fn clear_handle_inheritance(h: HANDLE) -> std::io::Result<()> {
+    if unsafe { sys_set_handle_information(h, HANDLE_FLAG_INHERIT, 0) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 /// Our own std handle for `fd` (0/1/2). Returns INVALID_HANDLE_VALUE/0 when
 /// the process has no console std handle (GUI subsystem).
 pub fn process_std_handle(fd: u32) -> HANDLE {
@@ -2188,12 +2197,43 @@ pub fn encoded_command_line_len(program: &std::path::Path, args: &[String]) -> u
     cmdline.len()
 }
 
+/// Mark whitelist handles that are not already inheritable for the
+/// duration of one CreateProcessW call, remembering the ones this call
+/// changed so they can be restored immediately afterwards. Handles that
+/// arrive inheritable keep their caller-owned flag untouched.
+fn arm_whitelisted_handles(handles: &[HANDLE], armed: &mut Vec<HANDLE>) -> std::io::Result<()> {
+    for &handle in handles {
+        let mut flags: DWORD = 0;
+        if unsafe { sys_get_handle_information(handle, &mut flags) } == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if flags & HANDLE_FLAG_INHERIT == 0 {
+            if unsafe {
+                sys_set_handle_information(handle, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT)
+            } == 0
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+            armed.push(handle);
+        }
+    }
+    Ok(())
+}
+
+fn disarm_whitelisted_handles(armed: &mut Vec<HANDLE>) {
+    for handle in armed.drain(..) {
+        unsafe {
+            sys_set_handle_information(handle, HANDLE_FLAG_INHERIT, 0);
+        }
+    }
+}
+
 /// Spawn `spec.program` with exactly the whitelisted handles inheritable.
-/// All handles in `std_handles`/`extra_handles` must be marked inheritable
-/// (use `duplicate_handle_inheritable` / `open_null_device`); a
-/// non-inheritable entry makes CreateProcessW fail with
-/// ERROR_INVALID_PARAMETER. Ownership of the handles stays with the caller —
-/// close them after the child has spawned.
+/// Handles in `std_handles`/`extra_handles` may be inheritable or not:
+/// non-inheritable ones are marked `HANDLE_FLAG_INHERIT` only for the
+/// CreateProcessW call and cleared again immediately afterwards, keeping
+/// the inheritable window minimal. Ownership of the handles stays with
+/// the caller — close them after the child has spawned.
 pub fn spawn_whitelisted(spec: &WhitelistedSpawn) -> std::io::Result<SpawnedChild> {
     let mut cmdline: Vec<u16> = Vec::new();
     push_quoted_arg(&mut cmdline, &spec.program.to_string_lossy());
@@ -2283,6 +2323,15 @@ pub fn spawn_whitelisted(spec: &WhitelistedSpawn) -> std::io::Result<SpawnedChil
     let cwd_w = spec.cwd.as_ref().map(|cwd| to_wide(&cwd.to_string_lossy()));
     let mut pi = PROCESS_INFORMATION::default();
     let orphan_flags = crate::executor::path::orphan_console_creation_flags();
+    let mut armed_handles: Vec<HANDLE> = Vec::with_capacity(handles.len());
+    if let Err(error) = arm_whitelisted_handles(&handles, &mut armed_handles) {
+        disarm_whitelisted_handles(&mut armed_handles);
+        unsafe {
+            sys_delete_proc_thread_attribute_list(attr_buf as _);
+            std::alloc::dealloc(attr_buf, layout);
+        }
+        return Err(error);
+    }
     let ok = unsafe {
         sys_create_process_w(
             program_w.as_ptr(),
@@ -2297,12 +2346,14 @@ pub fn spawn_whitelisted(spec: &WhitelistedSpawn) -> std::io::Result<SpawnedChil
             &mut pi,
         )
     };
+    let create_error = (ok == 0).then(std::io::Error::last_os_error);
+    disarm_whitelisted_handles(&mut armed_handles);
     unsafe {
         sys_delete_proc_thread_attribute_list(attr_buf as _);
         std::alloc::dealloc(attr_buf, layout);
     }
-    if ok == 0 {
-        return Err(std::io::Error::last_os_error());
+    if let Some(error) = create_error {
+        return Err(error);
     }
     crate::executor::path::adopt_orphan_console(pi.dwProcessId);
     unsafe {

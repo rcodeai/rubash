@@ -127,7 +127,21 @@ pub(super) fn parse_coproc_command(tokens: &[Token], start: usize) -> Option<(Co
             let next_is_compound = next_after.is_some_and(is_brace_group_token)
                 || is_keyword(tokens, i + 1, "{")
                 || is_keyword(tokens, i + 1, "(")
-                || is_coproc_shell_command_start(tokens, i + 1);
+                || (is_coproc_shell_command_start(tokens, i + 1)
+                    && (!is_keyword(tokens, i + 1, "coproc")
+                        || tokens.get(i + 2).is_some_and(|token| {
+                            !matches!(
+                                token.kind,
+                                TokenKind::Semicolon
+                                    | TokenKind::Background
+                                    | TokenKind::And
+                                    | TokenKind::Or
+                                    | TokenKind::Pipe
+                                    | TokenKind::PipeErr
+                                    | TokenKind::Eof
+                            ) && !is_keyword(tokens, i + 2, ")")
+                                && !is_keyword(tokens, i + 2, "}")
+                        })));
             // GNU parse.y:1125-1175 coproc grammar: `COPROC WORD
             // shell_command` — WORD is the coproc NAME only when what
             // follows is a compound/shell command. Before a SIMPLE

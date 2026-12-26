@@ -359,12 +359,12 @@ impl Executor {
         // GNU variables.c initialize_shell_variables: IFS is never
         // imported from the environment — a fresh shell always binds it
         // to the default " \t\n", discarding any inherited value (even an
-        // empty one, which would disable field splitting entirely). This
-        // initializer runs exactly at fresh-shell starts (process start
-        // and the in-process child path), never for state-cloned
-        // subshells, so an unconditional bind is the GNU shape
-        // (rubash#1334).
-        env_vars.insert("IFS".to_string(), " \t\n".to_string());
+        // empty one, which would disable field splitting entirely).
+        // A managed fork-shaped respawn instead retains the authenticated
+        // parent's variable snapshot, including an unset or empty IFS.
+        if !(keep_shlvl && crate::managed::callback_installed()) {
+            env_vars.insert("IFS".to_string(), " \t\n".to_string());
+        }
         // GNU variables.c initialize_shell_variables binds these defaults
         // for every fresh shell: OPTERR=1 unconditionally
         // (variables.c:612-613 bind_variable, getopts diagnostic default —
