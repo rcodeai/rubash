@@ -5,6 +5,7 @@ mod cwd_anchor;
 mod fd_delivery;
 mod fd_setup;
 mod guards_diag;
+mod launch_environment;
 
 use guards_diag::*;
 
@@ -778,18 +779,43 @@ impl Executor {
         if cmd.words.is_empty() {
             return Ok(());
         }
+        let managed = crate::managed::active();
+        if crate::managed::denied() {
+            return Err(ExecuteError::HostCancelled);
+        }
+        let resolved = if managed {
+            self.find_scoped_user_command(&cmd.words[0])
+        } else {
+            None
+        };
+        if let Some(program) = resolved.as_ref() {
+            let target = if program.is_absolute() {
+                program.clone()
+            } else {
+                self.shell_state.cwd.join(program)
+            };
+            if !crate::managed::authorize(
+                crate::managed::Kind::External,
+                &target.to_string_lossy(),
+                &cmd.words[1..],
+                &self.shell_state.cwd,
+            ) {
+                return Err(ExecuteError::HostCancelled);
+            }
+        }
 
-        if self.handle_external_shortcuts(cmd)? {
+
+        if !managed && self.handle_external_shortcuts(cmd)? {
             self.note_emulated_foreground_wait();
             return Ok(());
         }
 
-        if self.handle_host_external_command(cmd)? {
+        if !managed && self.handle_host_external_command(cmd)? {
             self.note_emulated_foreground_wait();
             return Ok(());
         }
 
-        if self.try_execute_via_external_backend(cmd)? {
+        if !managed && self.try_execute_via_external_backend(cmd)? {
             self.note_emulated_foreground_wait();
             return Ok(());
         }
@@ -809,7 +835,7 @@ impl Executor {
             return Ok(());
         }
 
-        let Some(program) = self.find_scoped_user_command(&cmd.words[0]) else {
+        let Some(program) = (if managed { resolved } else { self.find_scoped_user_command(&cmd.words[0]) }) else {
             // GNU execute_cmd.c (execute_simple_command /
             // command_not_found_handler): when the shell function
             // `command_not_found_handle` is defined, it is invoked with
@@ -954,6 +980,10 @@ impl Executor {
         // boundary is should_run_with_shell: files Windows cannot exec
         // natively get the GNU first-bytes classification before the
         // shell-script fallback wraps them.
+        if managed && crate::executor::path::should_run_with_shell(&program) {
+            self.finish_external_error(cmd, b"cannot execute script in managed mode\n", 126)?;
+            return Ok(());
+        }
         if crate::executor::path::should_run_with_shell(&program) {
             if let Some((diagnostic, status)) = self.exec_format_refusal(cmd, &program) {
                 let mut stderr = Vec::new();
@@ -985,6 +1015,10 @@ impl Executor {
         // process model is the emulation.
         #[cfg(unix)]
         let enoexec_child = if is_enoexec_candidate(&program) {
+            if managed {
+                self.finish_external_error(cmd, b"cannot execute script in managed mode\n", 126)?;
+                return Ok(());
+            }
             if let Some((diagnostic, status)) = self.exec_format_refusal(cmd, &program) {
                 let mut stderr = Vec::new();
                 let _ = writeln!(&mut stderr, "{diagnostic}");
@@ -1077,7 +1111,15 @@ impl Executor {
         );
         // G-02: children are born in the session cwd, not the process cwd.
         self.stamp_spawn_cwd(&mut process);
-        self.apply_external_environment(cmd, &mut process, &spawn_program);
+        let launch_environment = self.compose_external_environment(cmd, &spawn_program);
+        self.managed_guard_launch_environment(&launch_environment)?;
+        process.env_clear();
+        for (name, value) in launch_environment {
+            process.env(
+                name,
+                crate::executor::substitution_metadata::env_value_to_os_string(&value),
+            );
+        }
         self.apply_external_redirects(cmd, &mut process, Some(&mut preopened))?;
         // A retargeted ENOEXEC spawn takes the find_shell spawn
         // shape (used_shell = true, bookkeeping keyed on the script):
@@ -1123,6 +1165,9 @@ impl Executor {
         cmd: &CommandNode,
         assignments_applied: bool,
     ) -> Option<HostExternalCommandOutput> {
+        if crate::managed::active() {
+            return None;
+        }
         let mut env_vars = self.shell_state.env_vars.clone();
         // rubash#1766, adjudication (c): a nameref cell's plain text is
         // the TARGET NAME, not a value — handing it to the host as an
@@ -2065,6 +2110,9 @@ impl Executor {
     /// env receives, and GNU adjusts before building it); the spawn
     /// seam still re-checks the full predicate before replacing.
     fn exec_replace_tail_state_ready(&self) -> bool {
+        if crate::managed::active() {
+            return false;
+        }
         if self.exec_replace_dispatch_stamp.get() == 0 {
             return false;
         }
@@ -2582,8 +2630,9 @@ impl Executor {
         // job_control_channel_active_in_subshell and the Stopped arm
         // of wait_fg_child_job_control).
         #[cfg(unix)]
-        let fg_job_control = (self.job_control_channel_active()
-            || self.job_control_channel_active_in_subshell())
+        let fg_job_control = !crate::managed::active()
+            && (self.job_control_channel_active()
+                || self.job_control_channel_active_in_subshell())
             && !matches!(
                 self.external_stdio_outcome,
                 Some(super::external_redirects::ExternalStdioOutcome::CapturePipe(..))
@@ -3074,6 +3123,11 @@ impl Executor {
                 // no later command mistakes it for its own.
                 self.external_stdio_outcome = None;
                 if !used_shell && is_exec_format_error(&error) {
+                    if crate::managed::active() {
+                        dev_ops.disarm_finish();
+                        self.finish_external_error(cmd, b"cannot execute script in managed mode\n", 126)?;
+                        return Ok(());
+                    }
                     // GNU execute_cmd.c:6139-6233 (shell_execve): when the OS
                     // refuses to exec a file, its first bytes decide. A #!
                     // interpreter specifier whose interpreter cannot be

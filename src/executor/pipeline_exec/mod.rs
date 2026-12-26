@@ -1141,7 +1141,7 @@ impl Executor {
         // restore only ever runs on the all-declined path, just before
         // the sequential stage loop re-expands every word itself.
         let saved_discard_latches = self.snapshot_discard_latches();
-        if self.execute_timed_read_pipeline(&commands)?.is_some() {
+        if !crate::managed::active() && self.execute_timed_read_pipeline(&commands)?.is_some() {
             return Ok(Some(end + 1));
         }
 
@@ -1156,7 +1156,9 @@ impl Executor {
         // external consumer chain runs the consumers concurrently on OS pipes
         // so an unbounded writer dies on the broken pipe instead of being
         // slurped into memory by the sequential loop.
-        if self.execute_shell_writer_pipeline(&commands)?.is_some() {
+        if !crate::managed::active()
+            && self.execute_shell_writer_pipeline(&commands)?.is_some()
+        {
             return Ok(Some(end + 1));
         }
 
@@ -1166,9 +1168,10 @@ impl Executor {
         // the streams interleave in production order (GNU forks every
         // element, execute_cmd.c:2620) instead of the sequential loop's
         // capture-then-emit. See `execute_streaming_sandwich_pipeline`.
-        if self
-            .execute_streaming_sandwich_pipeline(&commands)?
-            .is_some()
+        if !crate::managed::active()
+            && self
+                .execute_streaming_sandwich_pipeline(&commands)?
+                .is_some()
         {
             return Ok(Some(end + 1));
         }
@@ -1182,9 +1185,10 @@ impl Executor {
         // read fd 0 directly; when the tail stops reading its read end closes
         // and the producers are terminated with the SIGPIPE shape (141). See
         // `execute_external_prefix_streaming_tail`.
-        if self
-            .execute_external_prefix_streaming_tail(&commands)?
-            .is_some()
+        if !crate::managed::active()
+            && self
+                .execute_external_prefix_streaming_tail(&commands)?
+                .is_some()
         {
             return Ok(Some(end + 1));
         }
@@ -1222,7 +1226,7 @@ impl Executor {
         // shell-side tail, run the leading external members concurrently
         // here and continue the sequential loop from the tail with the
         // bounded captured output as its input.
-        if time_prefix.is_none() {
+        if !crate::managed::active() && time_prefix.is_none() {
             // rubash#1540: same speculation bracket as the fast paths
             // above — a declined prefix attempt expanded member words on
             // this executor, and its DISCARD latches must not become the
@@ -2199,6 +2203,9 @@ impl Executor {
         &mut self,
         commands: &[&CommandNode],
     ) -> Result<Option<Vec<(String, String, i32)>>, ExecuteError> {
+        if crate::managed::active() {
+            return Ok(None);
+        }
         if commands.len() < 2
             || self.stderr_capture.is_some()
             // GNU runs each pipeline element's run_debug_trap inside the
@@ -5922,6 +5929,62 @@ impl Executor {
     }
 
     #[cfg(not(windows))]
+    fn managed_concurrent_stage_inert(&self, command: &CommandNode) -> bool {
+        let inert = |word: &str, allow_equals: bool| {
+            !word.is_empty()
+                && word.bytes().all(|byte| {
+                    byte.is_ascii_alphanumeric()
+                        || matches!(byte, b'_' | b'-' | b'.' | b'/' | b':' | b'+' | b',')
+                        || (allow_equals && byte == b'=')
+                })
+        };
+        if command.words.is_empty()
+            || command.background
+            || command.subshell
+            || command_is_compound_pipeline_stage(command)
+            || command_has_non_concurrent_pipeline_redirects(command, 0, 2)
+            || !command.redirects.is_empty()
+            || command.redirect_in.is_some()
+            || command.redirect_out.is_some()
+            || command.append.is_some()
+            || command.redirect_err.is_some()
+            || command.redirect_err_append.is_some()
+            || command.heredoc.is_some()
+            || command.heredoc_body.is_some()
+            || command.heredoc_delimiter.is_some()
+            || !command.heredoc_redirects.is_empty()
+            || command.here_string.is_some()
+            || command.here_string_carrier.is_some()
+            || !command.assignments.is_empty()
+            || !command.compound_assignments.is_empty()
+            || !command.array_element_assignments.is_empty()
+            || !command.assignment_raws.is_empty()
+            || !command.process_substitutions.is_empty()
+            || command_has_pipeline_process_substitution(command)
+            || self.shell_state.env_vars.shell_option_enabled("xtrace")
+        {
+            return false;
+        }
+        let rewrites_fd_operand = |word: &str| {
+            word.contains("/dev/fd")
+                || word.contains("/dev/std")
+                || (word.contains("/proc/") && word.contains("/fd"))
+        };
+        command.words.iter().enumerate().all(|(index, word)| {
+            let allow_equals = index > 0;
+            command.word_metadata.get(index).is_some_and(|metadata| {
+                metadata.process_substitutions.is_empty()
+                    && inert(word, allow_equals)
+                    && inert(&metadata.value, allow_equals)
+                    && inert(&metadata.raw, allow_equals)
+                    && !rewrites_fd_operand(word)
+                    && !rewrites_fd_operand(&metadata.value)
+                    && !rewrites_fd_operand(&metadata.raw)
+            })
+        })
+    }
+
+    #[cfg(not(windows))]
     // nested aggregate named by its use sites; an alias would only restate it
     #[allow(clippy::type_complexity)]
     fn execute_external_pipeline_concurrently(
@@ -5996,6 +6059,17 @@ impl Executor {
                     || self.parameter_assignment_error(command).is_some()
                     || self.pipeline_member_arith_failglob_risk(command)
             })
+            || (crate::managed::active()
+                && (commands
+                    .iter()
+                    .any(|command| !self.managed_concurrent_stage_inert(command))
+                    || match self.fd_table.entries.get(&0) {
+                        Some(entry) => {
+                            entry.closed
+                                || !matches!(entry.read, Some(FdReadEndpoint::InheritedProcessStdin))
+                        }
+                        None => false,
+                    }))
         {
             return Ok(None);
         }
@@ -6005,9 +6079,42 @@ impl Executor {
         let spec_saved_arith = self.snapshot_arithmetic_error_flags();
         let spec_saved_discard = self.snapshot_discard_latches();
         let spec_saved_no_closing_brace = self.no_closing_brace_failure.get();
-        let _speculative_guard = SpeculativeExpansionGuard::new();
+        let _speculative_guard = if crate::managed::active() {
+            None
+        } else {
+            Some(SpeculativeExpansionGuard::new())
+        };
         let mut specs = Vec::with_capacity(commands.len());
         for command in commands {
+            if crate::managed::active() {
+                let expanded_name = command.words[0].clone();
+                if (self.shell_state.env_vars.shell_option_enabled("restricted")
+                    && self
+                        .restricted_command_error(command, &expanded_name)
+                        .is_some())
+                    || self.routes_as_builtin(&expanded_name)
+                    || self
+                        .function_name_for_command_word(&expanded_name)
+                        .is_some()
+                {
+                    return Ok(None);
+                }
+                let Some(program) = find_user_command(&expanded_name, &self.shell_state.env_vars)
+                else {
+                    return Ok(None);
+                };
+                if internal_pipeline_program_name(&program).is_some()
+                    || crate::executor::path::should_run_with_shell(&program)
+                {
+                    return Ok(None);
+                }
+                specs.push((
+                    program,
+                    expanded_name,
+                    command.words[1..].to_vec(),
+                ));
+                continue;
+            }
             if command.words.is_empty()
                 || command
                     .words
@@ -6109,12 +6216,43 @@ impl Executor {
             return Ok(None);
         }
 
+        if crate::managed::active() {
+            // Validate every member's final cleared environment, then
+            // authorize every exact resolved program/argv pair before any
+            // pipe or child effect. The strict managed admission above
+            // rejects assignments, redirects and expansion-sensitive words,
+            // so these specs are the exact argv that will launch.
+            for (index, (program, _, _)) in specs.iter().enumerate() {
+                let mut preflight = std::process::Command::new(program);
+                self.apply_external_environment(commands[index], &mut preflight, program);
+                self.managed_guard_cleared_command_environment(&preflight)?;
+            }
+            for (program, _, args) in &specs {
+                let target = if program.is_absolute() {
+                    program.clone()
+                } else {
+                    self.shell_state.cwd.join(program)
+                };
+                if !crate::managed::authorize(
+                    crate::managed::Kind::External,
+                    &target.to_string_lossy(),
+                    args,
+                    &self.shell_state.cwd,
+                ) {
+                    return Err(ExecuteError::HostCancelled);
+                }
+            }
+        }
+
         // rubash#2029: the streaming prefix members never carry an fd-alias
         // redirect (concurrent_external_stage_spec declines redirect_in),
         // so the alias fold target cannot exist here.
         let mut stage0_heredoc_death = None;
-        let (stage0_input, stage0_stdin_base, _alias_fold) =
-            self.initial_pipeline_input(commands[0], &mut stage0_heredoc_death);
+        let (stage0_input, stage0_stdin_base, _alias_fold) = if crate::managed::active() {
+            (String::new(), None, None)
+        } else {
+            self.initial_pipeline_input(commands[0], &mut stage0_heredoc_death)
+        };
         if stage0_heredoc_death.is_some() {
             // rubash#2763: a funsub-`exit` death in the element's stdin
             // bodies belongs to the sequential stage loop's dead-element
@@ -6123,15 +6261,16 @@ impl Executor {
         }
         // Same contract as the Windows path: with no fd-0 binding the
         // first child inherits the shell's real stdin handle.
-        let stage0_inherits = stage0_input.is_empty()
-            && self.stdin_string_for_command(commands[0]).is_none()
-            && match self.fd_table.entries.get(&0) {
-                Some(entry) => {
-                    !entry.closed
-                        && matches!(entry.read, Some(FdReadEndpoint::InheritedProcessStdin))
-                }
-                None => true,
-            };
+        let stage0_inherits = crate::managed::active()
+            || (stage0_input.is_empty()
+                && self.stdin_string_for_command(commands[0]).is_none()
+                && match self.fd_table.entries.get(&0) {
+                    Some(entry) => {
+                        !entry.closed
+                            && matches!(entry.read, Some(FdReadEndpoint::InheritedProcessStdin))
+                    }
+                    None => true,
+                });
 
         // `processes` holds one slot per stage — `None` for a member
         // whose spawn itself failed (GNU: the forked child's execve
@@ -6175,8 +6314,8 @@ impl Executor {
         // in-process subshell too). `job_pgrp` is the leader's pid
         // once stage 0 has spawned; later stages join it.
         #[cfg(unix)]
-        let job_control =
-            self.job_control_channel_active() || self.job_control_channel_active_in_subshell();
+        let job_control = !crate::managed::active()
+            && (self.job_control_channel_active() || self.job_control_channel_active_in_subshell());
         #[cfg(unix)]
         let mut job_pgrp: Option<u32> = None;
 
@@ -6229,6 +6368,9 @@ impl Executor {
             self.apply_external_environment(commands[index], &mut process, program);
             let prefix_arith_status = self.take_prefix_arith_failure(&prefix_arith_before);
             self.restore_spec_env_into_process(saved_env, &mut process);
+            if crate::managed::active() {
+                self.managed_guard_cleared_command_environment(&process)?;
+            }
 
             if let Some(stdout) = previous_stdout.take() {
                 process.stdin(Stdio::from(stdout));
@@ -6886,5 +7028,173 @@ OUT="$log"
         ex.execute_ast(&ast).expect("execute");
         assert_eq!(ex.exit_code, 0);
         assert_eq!(ex.get_env("OUT"), Some("AB"));
+    }
+}
+
+#[cfg(all(test, unix))]
+mod managed_pipeline_gate_tests {
+    use super::*;
+    use crate::lexer::tokenize;
+    use crate::managed::{self, Kind};
+    use crate::parser::parse;
+    use std::sync::{Arc, Mutex};
+
+    type Record = (Kind, String, Vec<String>);
+
+    fn run_script(script: &str, deny: Option<Kind>) -> (Result<(), ExecuteError>, Vec<Record>) {
+        let records = Arc::new(Mutex::new(Vec::new()));
+        let sink = records.clone();
+        managed::install(move |kind, target, args, _cwd| {
+            sink.lock()
+                .unwrap()
+                .push((kind, target.to_string(), args.to_vec()));
+            deny != Some(kind)
+        })
+        .expect("install managed callback in isolated test process");
+        let ast = parse(&tokenize(script));
+        let mut executor = Executor::new();
+        executor
+            .managed_capture_launch_environment()
+            .expect("capture trusted launch environment in isolated test process");
+        let result = executor.execute_ast(&ast);
+        let recorded = records.lock().unwrap().clone();
+        (result, recorded)
+    }
+
+    #[test]
+    fn managed_gate_child_scenario() {
+        let Ok(scenario) = std::env::var("RUBASH_MANAGED_GATE_SCENARIO") else {
+            return;
+        };
+        match scenario.as_str() {
+            "pipeline" => {
+                let (result, records) = run_script("printf 'hello\\n' | grep hello\n", None);
+                assert!(result.is_ok(), "pipeline result: {result:?}");
+                assert!(records
+                    .iter()
+                    .any(|(kind, target, _)| *kind == Kind::Builtin && target == "printf"));
+                assert!(records.iter().any(|(kind, target, args)| {
+                    *kind == Kind::External
+                        && target.ends_with("grep")
+                        && args.len() == 1
+                        && args[0] == "hello"
+                }));
+            }
+            "procsub" => {
+                let (result, records) = run_script("cat <(printf procsub)\n", None);
+                assert!(result.is_ok(), "procsub result: {result:?}");
+                assert!(records
+                    .iter()
+                    .any(|(kind, target, _)| *kind == Kind::Builtin && target == "printf"));
+                assert!(records
+                    .iter()
+                    .any(|(kind, target, _)| *kind == Kind::External && target.ends_with("cat")));
+            }
+            "background" => {
+                let (result, records) = run_script("/bin/sh -c 'exit 0' &\nwait\n", None);
+                assert!(result.is_ok(), "background result: {result:?}");
+                assert!(records.iter().any(|(kind, target, args)| {
+                    *kind == Kind::External
+                        && target == "/bin/sh"
+                        && args.len() == 2
+                        && args[0] == "-c"
+                        && args[1] == "exit 0"
+                }));
+            }
+            "coproc" => {
+                let (result, records) = run_script("coproc /bin/sh -c 'exit 0'\nwait\n", None);
+                assert!(result.is_ok(), "coproc result: {result:?}");
+                assert!(records.iter().any(|(kind, target, args)| {
+                    *kind == Kind::External
+                        && target == "/bin/sh"
+                        && args.len() == 2
+                        && args[0] == "-c"
+                        && args[1] == "exit 0"
+                }));
+            }
+            "concurrent-infinite" => {
+                let (result, records) = run_script("/usr/bin/yes | /usr/bin/head -n 1\n", None);
+                assert!(result.is_ok(), "concurrent pipeline result: {result:?}");
+                assert!(records.iter().any(|(kind, target, args)| {
+                    *kind == Kind::External && target.ends_with("/yes") && args.is_empty()
+                }));
+                assert!(records.iter().any(|(kind, target, args)| {
+                    *kind == Kind::External
+                        && target.ends_with("/head")
+                        && args.len() == 2
+                        && args[0].as_str() == "-n"
+                        && args[1].as_str() == "1"
+                }));
+            }
+            "deny-pipeline" => {
+                let (result, records) =
+                    run_script("printf 'hello\\n' | grep hello\n", Some(Kind::External));
+                assert!(managed::denied());
+                assert!(result.is_err(), "denied pipeline unexpectedly succeeded: {records:?}");
+            }
+            other => panic!("unknown managed gate scenario: {other}"),
+        }
+    }
+
+    fn run_gate_scenario_with_deadline(
+        exe: &std::path::Path,
+        scenario: &str,
+        deadline: std::time::Duration,
+    ) -> std::process::Output {
+        let mut child = std::process::Command::new(exe)
+            .args(["managed_gate_child_scenario", "--nocapture", "--test-threads=1"])
+            .env("RUBASH_MANAGED_GATE_SCENARIO", scenario)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn isolated managed gate test");
+        let end = std::time::Instant::now() + deadline;
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => break,
+                Ok(None) if std::time::Instant::now() < end => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Ok(None) => {
+                    let _ = child.kill();
+                    drop(child.stdout.take());
+                    drop(child.stderr.take());
+                    let _ = child.wait();
+                    panic!("scenario {scenario} exceeded {deadline:?}");
+                }
+                Err(error) => panic!("wait for scenario {scenario}: {error}"),
+            }
+        }
+        child
+            .wait_with_output()
+            .expect("collect managed gate test output")
+    }
+
+    #[test]
+    fn managed_routes_pipeline_and_compound_paths_through_gate() {
+        if std::env::var_os("RUBASH_MANAGED_GATE_SCENARIO").is_some() {
+            return;
+        }
+        let exe = std::env::current_exe().expect("test executable");
+        for scenario in [
+            "pipeline",
+            "procsub",
+            "background",
+            "coproc",
+            "concurrent-infinite",
+            "deny-pipeline",
+        ] {
+            let output = run_gate_scenario_with_deadline(
+                &exe,
+                scenario,
+                std::time::Duration::from_secs(10),
+            );
+            assert!(
+                output.status.success(),
+                "scenario {scenario} failed:\nstdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
     }
 }

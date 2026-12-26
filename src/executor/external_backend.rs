@@ -41,7 +41,7 @@ impl Executor {
     }
 
     pub(in crate::executor) fn emulated_external_backend_active(&self) -> bool {
-        self.external_command_backend().uses_in_process_emulation()
+        !crate::managed::active() && self.external_command_backend().uses_in_process_emulation()
     }
 
     pub(in crate::executor) fn try_execute_via_external_backend(

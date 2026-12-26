@@ -346,7 +346,24 @@ impl Executor {
                 &program,
                 &self.shell_state.env_vars,
             );
-            let job_control = self.shell_state.env_vars.shell_option_enabled("monitor");
+            if crate::managed::active() {
+                let target = exec_name.as_deref().map(std::path::Path::new).unwrap_or(&program);
+                let target = if target.is_absolute() {
+                    target.to_path_buf()
+                } else {
+                    self.shell_state.cwd.join(target)
+                };
+                if !crate::managed::authorize(
+                    crate::managed::Kind::External,
+                    &target.to_string_lossy(),
+                    &argv[1..],
+                    &self.shell_state.cwd,
+                ) {
+                    return Err(ExecuteError::HostCancelled);
+                }
+            }
+            let job_control = !crate::managed::active()
+                && self.shell_state.env_vars.shell_option_enabled("monitor");
             // rubash#2925: on unix the direct spawn is a raw fork, not
             // `Command::spawn` — the spawn's error-pipe sync blocks the
             // parent until the child execs, so the parent's kill always
@@ -388,6 +405,7 @@ impl Executor {
                 } else {
                     env_pairs
                 };
+                self.managed_guard_launch_environment(&env_pairs)?;
                 self.spawn_async_direct(
                     exec_path,
                     &argv,
@@ -427,6 +445,7 @@ impl Executor {
                 if self.nofork_spawn_adjust_allowed() {
                     process.env("SHLVL", self.nofork_spawn_adjusted_shlvl());
                 }
+                self.managed_guard_cleared_command_environment(&process)?;
                 self.stamp_spawn_cwd(&mut process);
                 suppress_orphan_console(&mut process);
                 crate::fault_injection::spawn_command(&mut process)
@@ -465,6 +484,13 @@ impl Executor {
                 Err(error) => return Err(error.into()),
             }
         }
+        if crate::managed::active() {
+            let _ = self.write_default_stderr(
+                b"managed shell cannot respawn a background command body\n",
+            );
+            self.exit_code = 1;
+            return Ok(());
+        }
         // rubash#4474: GNU's async path does not wrap a body that IS a
         // pipeline in a second subshell — execute_async_command forks each
         // member off the main shell, and $! names the LAST member
@@ -486,7 +512,7 @@ impl Executor {
         // job-control arm (jobs.c:2390) before it can claim the same
         // shape, so it stays on the wrapper until that follow-up lands.
         #[cfg(windows)]
-        if !self.xtrace_enabled() && !captured_pipe_writer {
+        if !crate::managed::active() && !self.xtrace_enabled() && !captured_pipe_writer {
             let mut payload = &background_command.command;
             loop {
                 if let Some(inverted_command) = &payload.inverted_command {
@@ -1367,10 +1393,11 @@ impl Executor {
                 // rubash#2241: under job control the respawned async child
                 // leads its own process group (GNU jobs.c:2390 make_child),
                 // matching the pgrp the job table records for it below.
-                new_process_group: crate::builtins::set::shell_option_enabled(
-                    &self.shell_state.env_vars,
-                    "monitor",
-                ),
+                new_process_group: !crate::managed::active()
+                    && crate::builtins::set::shell_option_enabled(
+                        &self.shell_state.env_vars,
+                        "monitor",
+                    ),
             })
         });
         for h in owned_handles {

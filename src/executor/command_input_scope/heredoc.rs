@@ -290,6 +290,14 @@ impl Executor {
             crate::executor::path::shell_path_to_windows(&target, &self.shell_state.env_vars),
             &self.shell_state.env_vars,
         ));
+        if !crate::managed::authorize(
+            crate::managed::Kind::Redirect,
+            &path.to_string_lossy(),
+            &["<".to_string()],
+            &self.shell_state.cwd,
+        ) {
+            return None;
+        }
         // rubash#1903: a WinuxCmd fifo marker is a regular file on disk,
         // so the metadata class below admits it and FileFd::open_read
         // would bind a plain handle on the marker bytes — the body's
@@ -482,7 +490,7 @@ impl Executor {
         if crate::executor::execution_misc::redirect_target_fd_and_move(&target).is_some() {
             return None;
         }
-        if redirect.append {
+        if redirect.append && redirect.kind != crate::parser::RedirectKind::ReadWrite {
             return None;
         }
         if crate::special_paths::synthetic_proc_content(&target).is_some() {
@@ -523,6 +531,19 @@ impl Executor {
             crate::executor::path::shell_path_to_windows(&target, &self.shell_state.env_vars),
             &self.shell_state.env_vars,
         ));
+        let operator = if redirect.kind == crate::parser::RedirectKind::ReadWrite {
+            "<>"
+        } else {
+            "<"
+        };
+        if !crate::managed::authorize(
+            crate::managed::Kind::Redirect,
+            &path.to_string_lossy(),
+            &[operator.to_string()],
+            &self.shell_state.cwd,
+        ) {
+            return Some(format!("{}{}: Permission denied", self.compound_redirect_error_prefix(cmd), target));
+        }
         // `<> word` (r_input_output) opens O_RDWR|O_CREAT (make_cmd.c:682),
         // so a missing name is CREATED by the open and never fails here
         // (rubash#264); a genuine open error (bad directory, permission)

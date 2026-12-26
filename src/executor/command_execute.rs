@@ -99,6 +99,9 @@ impl Executor {
         &mut self,
         cmd: &CommandNode,
     ) -> Option<Result<(), ExecuteError>> {
+        if crate::managed::active() {
+            return None;
+        }
         let word0 = cmd.words.first()?;
         let bracket = match word0.as_str() {
             "[" => true,
@@ -302,6 +305,9 @@ impl Executor {
         &mut self,
         cmd: &CommandNode,
     ) -> Option<Result<(), ExecuteError>> {
+        if crate::managed::active() {
+            return None;
+        }
         let word = cmd.words.first()?;
         let bracket = match word.as_str() {
             "[" => true,

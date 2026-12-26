@@ -646,6 +646,21 @@ where
             }
         }
     };
+    // Authorize the actual resolved destination immediately before the
+    // directory change commits. The physical path is the one the shell will
+    // adopt; no PWD/OLDPWD, stack, output or cwd state has changed yet.
+    let resolved_directory = physical.to_string_lossy().into_owned();
+    if !crate::managed::authorize(
+        crate::managed::Kind::Cwd,
+        "cd",
+        std::slice::from_ref(&resolved_directory),
+        cwd.as_path(),
+    ) {
+        return Ok(CdOutcome {
+            status: EXECUTION_FAILURE,
+            path_adopting_move: false,
+        });
+    }
     // The canon-failed `cd .` in a deleted cwd owes the getcwd
     // diagnostic (resetpwd("cd") -> get_working_directory, whose
     // caller name is the literal "cd", builtins/common.c:592) BEFORE

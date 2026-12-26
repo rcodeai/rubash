@@ -230,9 +230,9 @@ fn linux_realtime_and_holes() {
     assert_eq!(super::normalize_signal("32"), Some("32".into()));
     assert_eq!(super::normalize_signal("33"), Some("33".into()));
     assert_eq!(super::normalize_signal("65"), None);
-    assert_eq!(super::entry_ignored_key(32), Some("32".into()));
-    assert_eq!(super::entry_ignored_key(38), Some("SIGRTMIN+4".into()));
-    assert_eq!(super::entry_ignored_key(65), None);
+    assert_eq!(super::state::entry_ignored_key(32), Some("32".into()));
+    assert_eq!(super::state::entry_ignored_key(38), Some("SIGRTMIN+4".into()));
+    assert_eq!(super::state::entry_ignored_key(65), None);
 }
 
 /// Android (bionic): the realtime block sits at 41..64
@@ -262,8 +262,8 @@ fn android_realtime_and_holes() {
     assert_eq!(super::normalize_signal("32"), Some("32".into()));
     assert_eq!(super::normalize_signal("40"), Some("40".into()));
     assert_eq!(super::normalize_signal("65"), None);
-    assert_eq!(super::entry_ignored_key(38), Some("38".into()));
-    assert_eq!(super::entry_ignored_key(41), Some("SIGRTMIN".into()));
+    assert_eq!(super::state::entry_ignored_key(38), Some("38".into()));
+    assert_eq!(super::state::entry_ignored_key(41), Some("SIGRTMIN".into()));
 }
 
 /// Darwin/BSD: reordered slots follow libc, Linux-only names are gone.

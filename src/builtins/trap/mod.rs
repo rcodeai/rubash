@@ -490,7 +490,7 @@ pub(crate) use state::{
     seed_startup_traps, set_trap, take_exit_trap, transport_inherited_ignores,
 };
 #[cfg(test)]
-use state::{canonicalize_orig_ignored_signals, entry_ignored_key};
+use state::canonicalize_orig_ignored_signals;
 use state::{orig_ignored_signals, trap_key, trap_list};
 
 #[cfg(test)]

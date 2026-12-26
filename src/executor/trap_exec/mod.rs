@@ -5859,6 +5859,9 @@ impl Executor {
         spawn_index: usize,
         spawn_plan: Option<&super::external_setup::ProcsubSpawnPlan>,
     ) -> Option<Rc<FileFd>> {
+        if crate::managed::active() {
+            return None;
+        }
         use std::process::Command;
         let exe = test_rubash_binary_from_env()
             .or_else(test_rubash_binary_from_current_exe)
@@ -11754,7 +11757,7 @@ impl Executor {
     /// keep the execve semantics of the fallback path) or when the
     /// emulation is disabled.
     fn execute_exec_env_command(&mut self, cmd: &CommandNode) -> Result<Option<i32>, ExecuteError> {
-        if cmd.words.get(1).map(String::as_str) != Some("env") {
+        if crate::managed::active() || cmd.words.get(1).map(String::as_str) != Some("env") {
             return Ok(None);
         }
         if crate::builtins::enable::is_disabled(&self.shell_state.env_vars, "env") {

@@ -445,7 +445,8 @@ fn counter_condition_shape(
     }
 
     let word = command.words.first().map(String::as_str)?;
-    if !matches!(word, "[" | "test")
+    if crate::managed::active()
+        || !matches!(word, "[" | "test")
         || !crate::executor::command_execute::hot_test_command_is_fast(command)
         || !counter_compound_payloads_empty(command)
     {

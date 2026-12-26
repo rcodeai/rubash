@@ -742,6 +742,14 @@ impl Executor {
                     || dup_of_alias_open
                 {
                     if let InListBinding::File(path) = &in_list_verdict {
+                        if !crate::managed::authorize(
+                            crate::managed::Kind::Redirect,
+                            &path.to_string_lossy(),
+                            &["<".to_string()],
+                            &self.shell_state.cwd,
+                        ) {
+                            return None;
+                        }
                         if let Ok(bytes) = std::fs::read(path) {
                             return Some(
                                 crate::executor::substitution_metadata::bytes_to_shell_text(&bytes),
@@ -772,6 +780,14 @@ impl Executor {
                         _ => None,
                     };
                     if let Some(path) = reopen_path {
+                        if !crate::managed::authorize(
+                            crate::managed::Kind::Redirect,
+                            &path.to_string_lossy(),
+                            &["<".to_string()],
+                            &self.shell_state.cwd,
+                        ) {
+                            return None;
+                        }
                         if let Ok(bytes) = std::fs::read(&path) {
                             return Some(
                                 crate::executor::substitution_metadata::bytes_to_shell_text(&bytes),
@@ -859,6 +875,15 @@ impl Executor {
                     &self.shell_state.env_vars,
                 ))
             };
+            let operator = if redirect.append { "<>" } else { "<" };
+            if !crate::managed::authorize(
+                crate::managed::Kind::Redirect,
+                &path.to_string_lossy(),
+                &[operator.to_string()],
+                &self.shell_state.cwd,
+            ) {
+                return None;
+            }
             if redirect.append {
                 // rubash#3875: this create performs the `<>` entry's
                 // O_RDWR|O_CREAT open (the create side effect is the

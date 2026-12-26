@@ -311,9 +311,11 @@ impl Executor {
     /// rubash#2810: one relaxed atomic load — the read every safe
     /// point performs. `false` when no token is installed.
     pub(crate) fn host_cancel_requested(&self) -> bool {
-        self.cancel_token
-            .as_ref()
-            .is_some_and(crate::api::CancelToken::is_cancelled)
+        crate::managed::denied()
+            || self
+                .cancel_token
+                .as_ref()
+                .is_some_and(crate::api::CancelToken::is_cancelled)
     }
 
     /// rubash#2810: record that the current unit ended in a
@@ -1954,9 +1956,67 @@ impl Executor {
 
     /// G-02: the session's current working directory (physical form).
     /// cd/pushd/popd move this field only; the process cwd is never a
-    /// session-semantics source.
+    /// session-semantics source (except for the explicit trusted host
+    /// adoption below).
     pub fn session_cwd(&self) -> &std::path::Path {
         &self.shell_state.cwd
+    }
+
+    /// Trusted host adoption of a post-startup working directory.
+    ///
+    /// This is a host-only lifecycle step (not a shell operation), so it does
+    /// not consult the managed authorization callback. The target must be an
+    /// existing absolute directory; the process cwd, session cwd, logical cwd,
+    /// `PWD`/`OLDPWD`, and cwd anchor move together, or nothing changes.
+    pub(crate) fn set_trusted_cwd(
+        &mut self,
+        path: &std::path::Path,
+    ) -> Result<(), String> {
+        if !path.is_absolute() {
+            return Err(format!(
+                "working directory must be absolute: {}",
+                path.display()
+            ));
+        }
+        let canonical = crate::executor::path::probe_directory_for_chdir(path).map_err(
+            |error| {
+                format!(
+                    "cannot enter working directory {}: {}",
+                    path.display(),
+                    crate::posix_errors::message(&error)
+                )
+            },
+        )?;
+        std::env::set_current_dir(&canonical).map_err(|error| {
+            format!(
+                "cannot enter working directory {}: {}",
+                path.display(),
+                crate::posix_errors::message(&error)
+            )
+        })?;
+        let display =
+            crate::executor::path::shell_pwd_display_path(&canonical.to_string_lossy());
+        let old_pwd = self
+            .shell_state
+            .env_vars
+            .get("PWD")
+            .cloned()
+            .or_else(|| self.shell_state.logical_cwd.clone())
+            .unwrap_or_else(|| {
+                crate::executor::path::shell_pwd_display_path(
+                    &self.shell_state.cwd.to_string_lossy(),
+                )
+            });
+        self.shell_state.cwd = canonical;
+        self.shell_state.logical_cwd = Some(display.clone());
+        self.shell_state
+            .env_vars
+            .insert("OLDPWD".to_string(), old_pwd);
+        self.shell_state.env_vars.insert("PWD".to_string(), display);
+        self.shell_state.env_vars.remove("__RUBASH_PHYSICAL_PWD");
+        self.sync_cd_variables();
+        self.refresh_cwd_anchor();
+        Ok(())
     }
 
     /// GNU `pathexp.c:442 shell_glob_filename` for one pattern: pathname

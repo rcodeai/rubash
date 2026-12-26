@@ -18,6 +18,7 @@ impl Executor {
         process_substitution_files: ProcessSubstitutionFiles,
     ) -> Result<(), ExecuteError> {
         let _t = super::exec_profile::PhaseTimer::new(&super::exec_profile::P_MATCMD);
+        self.authorize_managed_simple_command(cmd)?;
         let standalone_assignments = cmd.words.is_empty() && !cmd.assignments.is_empty();
         let keep_temporary_assignments = self.keeps_temporary_assignments(cmd);
         // GNU execute_cmd.c: this_command_name is the command word for the

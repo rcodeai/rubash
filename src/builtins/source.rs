@@ -153,10 +153,31 @@ where
         crate::executor::substitution_metadata::fold_literal_char_escapes(invocation.filename);
     let filename = folded_filename.as_str();
 
+    if (is_null_device(filename) || crate::special_paths::fd_alias_target(filename).is_some())
+        && !crate::managed::authorize(
+            crate::managed::Kind::Source,
+            filename,
+            invocation.args,
+            &executor.shell_state.cwd,
+        )
+    {
+        executor.set_exit_code(1);
+        return Err(ExecuteError::ExitCode(1));
+    }
+
     if let Some(process_source) = filename
         .strip_prefix("<(")
         .and_then(|filename| filename.strip_suffix(')'))
     {
+        if !crate::managed::authorize(
+            crate::managed::Kind::Source,
+            filename,
+            invocation.args,
+            &executor.shell_state.cwd,
+        ) {
+            executor.set_exit_code(1);
+            return Err(ExecuteError::ExitCode(1));
+        }
         if let Some(source) = executor.process_substitution_output(process_source) {
             return execution::execute_text_maybe_redirected(
                 executor,
@@ -195,6 +216,15 @@ where
         // that generated text directly until process substitution is parsed.
         let source = args.iter().skip(1).cloned().collect::<Vec<_>>().join(" ");
         if !source.is_empty() {
+            if !crate::managed::authorize(
+                crate::managed::Kind::Source,
+                filename,
+                invocation.args,
+                &executor.shell_state.cwd,
+            ) {
+                executor.set_exit_code(1);
+                return Err(ExecuteError::ExitCode(1));
+            }
             return execution::execute_text_maybe_redirected(
                 executor,
                 &source,
@@ -327,6 +357,16 @@ where
         }
         return Ok(());
     };
+
+    if !crate::managed::authorize(
+        crate::managed::Kind::Source,
+        &source_path.to_string_lossy(),
+        invocation.args,
+        &executor.shell_state.cwd,
+    ) {
+        executor.set_exit_code(1);
+        return Err(ExecuteError::ExitCode(1));
+    }
 
     // GNU `source` has no UTF-8 validity gate either (builtins/source.def
     // reads the file as raw bytes); rubash#132: invalid-sequence bytes ride

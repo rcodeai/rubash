@@ -345,7 +345,7 @@ impl Executor {
                     let session_target =
                         self.session_path(self.redirect_target_filesystem_path_for_write(&target));
                     let Some(file) = coproc_open_or_report(
-                        open_redirect_append(&session_target).map(crate::fd::RedirectFile::from),
+                        self.open_append_target_for(Some(redirect), &target),
                         &err_spec,
                         &self.error_prefix(),
                     ) else {
@@ -419,7 +419,7 @@ impl Executor {
                     let session_target =
                         self.session_path(self.redirect_target_filesystem_path_for_write(&target));
                     let Some(file) = coproc_open_or_report(
-                        open_redirect_append(&session_target).map(crate::fd::RedirectFile::from),
+                        self.open_append_target_for(Some(redirect), &target),
                         &err_spec,
                         &self.error_prefix(),
                     ) else {
@@ -879,6 +879,14 @@ impl Executor {
                                 &self.shell_state.env_vars,
                             ),
                         );
+                        if !crate::managed::authorize(
+                            crate::managed::Kind::Redirect,
+                            &session_target.to_string_lossy(),
+                            &["<>".to_string()],
+                            &self.shell_state.cwd,
+                        ) {
+                            return Err(ExecuteError::HostCancelled);
+                        }
                         let Some(file) = coproc_open_or_report(
                             std::fs::OpenOptions::new()
                                 .read(true)

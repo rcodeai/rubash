@@ -99,6 +99,33 @@ impl Executor {
         self.open_append_target_for(None, target)
     }
 
+    pub(in crate::executor) fn open_command_append_target(
+        &self,
+        cmd: &crate::parser::CommandNode,
+        redirect: &crate::parser::Redirect,
+        target: &str,
+    ) -> io::Result<crate::fd::RedirectFile> {
+        let position = self.redirect_list_position(cmd, redirect);
+        if let Some(file) = self.take_pending_preopened(position, target) {
+            return file.duplicate_redirect_file();
+        }
+        self.open_append_target_for(Some(redirect), target)
+    }
+
+    pub(in crate::executor) fn open_command_output_file(
+        &self,
+        cmd: &crate::parser::CommandNode,
+        redirect: &crate::parser::Redirect,
+        target: &str,
+        clobber: bool,
+    ) -> io::Result<crate::fd::RedirectFile> {
+        let position = self.redirect_list_position(cmd, redirect);
+        if let Some(file) = self.take_pending_preopened(position, target) {
+            return file.duplicate_redirect_file();
+        }
+        self.create_redirect_output_for(Some(redirect), target, clobber)
+    }
+
     /// [`Self::open_append_target`] with the redirect node: the
     /// filesystem spelling resolves through the node's own recorded
     /// transport spelling, never a string-keyed record another redirect
@@ -115,6 +142,17 @@ impl Executor {
             Some(redirect) => self.redirect_target_filesystem_path_for(redirect, target),
             None => self.redirect_target_filesystem_path_for_write(target),
         };
+        let authorization_path = self.session_path(fs_path(target));
+        if !crate::managed::authorize(
+            crate::managed::Kind::Redirect,
+            &authorization_path.to_string_lossy(),
+            &[redirect.map_or(">>", |redirect| {
+                redirect.operator.trim_start_matches(|c: char| c.is_ascii_digit())
+            }).to_string()],
+            &self.shell_state.cwd,
+        ) {
+            return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+        }
         match crate::special_paths::classify_special_path(target) {
             SpecialPathClass::NetRedirect => self.open_net_redirect_raw(target),
             SpecialPathClass::NullDevice => OpenOptions::new()
@@ -432,6 +470,15 @@ impl Executor {
         append: bool,
         clobber: bool,
     ) -> Result<(), ExecuteError> {
+        let operator = if append { ">>" } else if clobber { ">|" } else { ">" };
+        if !crate::managed::authorize(
+            crate::managed::Kind::Redirect,
+            &path.to_string_lossy(),
+            &[operator.to_string()],
+            &self.shell_state.cwd,
+        ) {
+            return Err(io::Error::from(io::ErrorKind::PermissionDenied).into());
+        }
         use std::io::Write as _;
         let mut options = OpenOptions::new();
         options.write(true);
@@ -480,6 +527,15 @@ impl Executor {
         append: bool,
         clobber: bool,
     ) -> io::Result<crate::fd::RedirectFile> {
+        let operator = if append { ">>" } else if clobber { ">|" } else { ">" };
+        if !crate::managed::authorize(
+            crate::managed::Kind::Redirect,
+            &path.to_string_lossy(),
+            &[operator.to_string()],
+            &self.shell_state.cwd,
+        ) {
+            return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+        }
         if append {
             return crate::executor::execution_misc::open_redirect_append_existing(path)
                 .map(crate::fd::RedirectFile::from)

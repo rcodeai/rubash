@@ -117,7 +117,8 @@ impl Executor {
                 }
             }
             Some(PrimarySlot::Sleep) => {
-                if !self.emulated_external_stands_down("sleep")
+                if !crate::managed::active()
+                    && !self.emulated_external_stands_down("sleep")
                     // rubash#2398: with the job-control channel live,
                     // GNU's sleep is a real job-controlled child
                     // (jobs.c waitchld's WUNTRACED face) — the
@@ -279,7 +280,9 @@ impl Executor {
                 // out-of-band (e.g. inherited from an older shell),
                 // in which case dispatch falls through to the PATH
                 // body like every other disabled builtin.
-                if crate::builtins::enable::is_disabled(&self.shell_state.env_vars, "env") {
+                if crate::builtins::enable::is_disabled(&self.shell_state.env_vars, "env")
+                    || crate::managed::active()
+                {
                     self.execute_external(cmd)
                 } else {
                     self.execute_env_command(cmd)?;

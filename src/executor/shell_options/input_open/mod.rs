@@ -216,6 +216,14 @@ impl Executor {
                 use crate::executor::external_setup::InListBinding;
                 match self.in_list_binding(cmd, position, source_fd) {
                     InListBinding::File(path) => {
+                        if !crate::managed::authorize(
+                            crate::managed::Kind::Redirect,
+                            &path.to_string_lossy(),
+                            &["<".to_string()],
+                            &self.shell_state.cwd,
+                        ) {
+                            return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+                        }
                         return std::fs::File::open(&path)
                             .map(|_| ())
                             .map_err(|error| crate::posix_errors::path_error(target, error));
@@ -254,6 +262,17 @@ impl Executor {
         &self,
         target: &str,
     ) -> io::Result<crate::fd::RedirectFile> {
+        let authorization_path = self.session_path(
+            crate::executor::path::shell_path_to_windows_for_write(target, &self.shell_state.env_vars),
+        );
+        if !crate::managed::authorize(
+            crate::managed::Kind::Redirect,
+            &authorization_path.to_string_lossy(),
+            &["<>".to_string()],
+            &self.shell_state.cwd,
+        ) {
+            return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+        }
         use crate::special_paths::SpecialPathClass;
         match crate::special_paths::classify_special_path(target) {
             SpecialPathClass::NetRedirect => return self.open_net_redirect_raw(target),
@@ -883,6 +902,18 @@ impl Executor {
         target: &str,
         consume: bool,
     ) -> io::Result<crate::fd::RedirectFile> {
+        let authorization_path = self.session_path(crate::executor::path::windows_operand_file_path(
+            self.redirect_target_filesystem_path(target),
+            &self.shell_state.env_vars,
+        ));
+        if !crate::managed::authorize(
+            crate::managed::Kind::Redirect,
+            &authorization_path.to_string_lossy(),
+            &["<".to_string()],
+            &self.shell_state.cwd,
+        ) {
+            return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+        }
         // rubash#1950: a probe (consume == false) must not open a net
         // target either — the classified ladder would CONNECT, a real
         // connection the probe drops unread: it eats the peer's

@@ -926,6 +926,13 @@ impl Executor {
                 // every other state keeps the pair open below.
                 let probe_verdict = if already_parked {
                     Ok(())
+                } else if !crate::managed::authorize(
+                    crate::managed::Kind::Redirect,
+                    &path.to_string_lossy(),
+                    &["<>".to_string()],
+                    &self.shell_state.cwd,
+                ) {
+                    Err(io::Error::from(io::ErrorKind::PermissionDenied))
                 } else {
                     match self.anchored_redirect_probe(&target, true) {
                         Some(verdict) => verdict,
@@ -1014,9 +1021,18 @@ impl Executor {
                 // its verdict replaces the joined-path gate's (see
                 // Executor::anchored_redirect_probe); every other state
                 // keeps the gate below.
-                let probe_verdict = match self.anchored_redirect_probe(&target, false) {
-                    Some(verdict) => verdict,
-                    None => super::shell_options::probe_input_redirect_gate(&path),
+                let probe_verdict = if !crate::managed::authorize(
+                    crate::managed::Kind::Redirect,
+                    &path.to_string_lossy(),
+                    &["<".to_string()],
+                    &self.shell_state.cwd,
+                ) {
+                    Err(io::Error::from(io::ErrorKind::PermissionDenied))
+                } else {
+                    match self.anchored_redirect_probe(&target, false) {
+                        Some(verdict) => verdict,
+                        None => super::shell_options::probe_input_redirect_gate(&path),
+                    }
                 };
                 // The setup and mirror walks of this command reuse a
                 // success instead of opening the file again.

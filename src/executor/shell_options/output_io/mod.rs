@@ -175,6 +175,21 @@ impl Executor {
         target: &str,
         clobber: bool,
     ) -> io::Result<crate::fd::RedirectFile> {
+        if let Some(redirect) = redirect {
+            let authorization_path =
+                self.session_path(self.redirect_target_filesystem_path_for(redirect, target));
+            let operator = redirect
+                .operator
+                .trim_start_matches(|c: char| c.is_ascii_digit());
+            if !crate::managed::authorize(
+                crate::managed::Kind::Redirect,
+                &authorization_path.to_string_lossy(),
+                &[operator.to_string()],
+                &self.shell_state.cwd,
+            ) {
+                return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+            }
+        }
         // rubash#1026: /dev/tcp|udp targets connect a socket (see
         // open_net_redirect); noclobber has no meaning for them.
         if crate::special_paths::is_net_redirect_target(target) {

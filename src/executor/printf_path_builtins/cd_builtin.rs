@@ -43,6 +43,9 @@ impl Executor {
         cmd: &CommandNode,
     ) -> Result<crate::builtins::cd::CdOutcome, ExecuteError> {
         use std::io::Write as _;
+        if crate::managed::denied() {
+            return Err(ExecuteError::HostCancelled);
+        }
         // GNU redir.c do_redirections applies EVERY redirect of the simple
         // command in the current shell before the builtin runs and undoes
         // them afterwards (execute_cmd.c execute_simple_command builtin
@@ -174,6 +177,9 @@ impl Executor {
                 &mut stdout_sink,
                 &mut stderr_sink,
             )?;
+            if crate::managed::denied() {
+                return Err(ExecuteError::HostCancelled);
+            }
             let stdout_buffer = match stdout_sink {
                 CdOutSink::Dup(buffer) => Some(buffer),
                 _ => None,

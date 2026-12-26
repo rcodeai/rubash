@@ -69,6 +69,35 @@ impl Executor {
         // environment, not the shell-state snapshot a `rubash -c`
         // child re-imports).
         let direct_plan = self.plan_direct_coproc_command(cmd, coproc_cmd);
+        if crate::managed::active() {
+            let Some((program, argv)) = &direct_plan else {
+                eprintln!(
+                    "{}managed shell cannot respawn a coproc body",
+                    self.diagnostic_prefix()
+                );
+                self.exit_code = 1;
+                return Ok(());
+            };
+            let exec_name = crate::executor::path::spawn_exec_name(
+                &argv[0],
+                program,
+                &self.shell_state.env_vars,
+            );
+            let target = exec_name.as_deref().map(std::path::Path::new).unwrap_or(program);
+            let target = if target.is_absolute() {
+                target.to_path_buf()
+            } else {
+                self.shell_state.cwd.join(target)
+            };
+            if !crate::managed::authorize(
+                crate::managed::Kind::External,
+                &target.to_string_lossy(),
+                &argv[1..],
+                &self.shell_state.cwd,
+            ) {
+                return Err(ExecuteError::HostCancelled);
+            }
+        }
         // rubash#2356: byte size of the respawn argv, for the
         // state-channel spill's aggregate budget (the respawn route
         // gathers its environment into a Vec first — see the
@@ -474,6 +503,13 @@ impl Executor {
                     child_stdin,
                     displaced_writer,
                 }) => {
+                    if crate::managed::active() {
+                        return Err(if crate::managed::denied() {
+                            ExecuteError::HostCancelled
+                        } else {
+                            ExecuteError::ExitCode(1)
+                        });
+                    }
                     // rubash#4170: the ordered pass declined a
                     // redirect after reporting its diagnostic
                     // through the fd-2 binding in force at the
@@ -578,7 +614,9 @@ impl Executor {
             // control it leads its own process group like any other
             // async spawn (GNU jobs.c:2390 make_child).
             #[cfg(unix)]
-            if self.shell_state.env_vars.shell_option_enabled("monitor") {
+            if !crate::managed::active()
+                && self.shell_state.env_vars.shell_option_enabled("monitor")
+            {
                 unsafe {
                     use std::os::unix::process::CommandExt as _;
                     child.pre_exec(crate::signals::child_pre_exec_setpgid);
@@ -647,6 +685,9 @@ impl Executor {
             // child is a fork of the region's shell and carries its
             // pair. No-op when no emulated-limit cells exist.
             crate::builtins::ulimit::arm_emulated_limits(&mut child, &self.shell_state.env_vars);
+            if direct_plan.is_some() {
+                self.managed_guard_cleared_command_environment(&child)?;
+            }
             match crate::fault_injection::spawn_command(&mut child) {
                 Ok(mut child_proc) => {
                     // Rubash does not expose real coproc file descriptors yet,
@@ -682,10 +723,11 @@ impl Executor {
                     }
                     self.background_children
                         .insert(pid, crate::fd::SpawnedChild::from(child_proc));
-                    let job_control = crate::builtins::set::shell_option_enabled(
-                        &self.shell_state.env_vars,
-                        "monitor",
-                    );
+                    let job_control = !crate::managed::active()
+                        && crate::builtins::set::shell_option_enabled(
+                            &self.shell_state.env_vars,
+                            "monitor",
+                        );
                     // rubash#2241: parent half of the grouping
                     // (GNU jobs.c:2455).
                     #[cfg(unix)]

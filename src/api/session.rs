@@ -1716,6 +1716,15 @@ impl Session {
         self.executor.state_views().set_cwd(path)
     }
 
+    /// Trusted host adoption of the agent working directory after
+    /// startup. Validates an absolute existing directory, moves the
+    /// process cwd, session/physical and logical cwd, and refreshes
+    /// `PWD`/`OLDPWD`, without invoking the managed authorization
+    /// callback. Errors leave the session and process cwd unchanged.
+    pub fn set_trusted_cwd(&mut self, path: &Path) -> Result<(), String> {
+        self.executor.set_trusted_cwd(path)
+    }
+
     /// The session's positional parameters (`$@` as a list).
     pub fn positional(&self) -> Vec<String> {
         self.executor.positional_params()

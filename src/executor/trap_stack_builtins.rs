@@ -822,7 +822,7 @@ impl Executor {
                 .next();
         let status = {
             let mut diag = super::builtin_diag::Diag::new(row, &mut stderr);
-            let status = crate::builtins::pushd::execute_with_io(
+            let outcome = crate::builtins::pushd::execute_with_io(
                 row,
                 builtin,
                 cmd.words[1..].iter().map(String::as_str),
@@ -831,8 +831,11 @@ impl Executor {
                 &mut diag,
                 &mut stdout,
             );
+            if crate::managed::denied() {
+                return Err(ExecuteError::HostCancelled);
+            }
             diag.flush_with(|| self.diagnostic_prolog());
-            status?
+            outcome?
         };
         // GNU pushd.def:296-302 delegates the Dir operand to
         // cd_builtin, so pushd/popd are cd-family movers: a move must

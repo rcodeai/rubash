@@ -97,7 +97,7 @@ impl Executor {
         cmd: &CommandNode,
         name: &str,
     ) -> Result<(), ExecuteError> {
-        if self.registered_stand_down(name) {
+        if crate::managed::active() || self.registered_stand_down(name) {
             return self.execute_external(cmd);
         }
         self.execute_status_builtin(cmd, |executor, cmd| {
@@ -109,7 +109,7 @@ impl Executor {
         &mut self,
         cmd: &CommandNode,
     ) -> Result<(), ExecuteError> {
-        if self.emulated_external_stands_down("stty") {
+        if crate::managed::active() || self.emulated_external_stands_down("stty") {
             return self.execute_external(cmd);
         }
         self.execute_status_builtin(cmd, |executor, cmd| {
@@ -124,7 +124,7 @@ impl Executor {
         try_fast_path: impl FnOnce(&mut Self, &CommandNode) -> Option<i32>,
         record_resolution: impl FnOnce(&mut crate::shell::var_table::VarTable, &str),
     ) -> Result<(), ExecuteError> {
-        if !self.emulated_external_stands_down(name) {
+        if !crate::managed::active() && !self.emulated_external_stands_down(name) {
             if let Some(status) = try_fast_path(self, cmd) {
                 // rubash#2736: an answered fast path records
                 // the PATH resolution, as GNU's locate does.
@@ -143,11 +143,9 @@ impl Executor {
     /// Placement is load-bearing and mirrors GNU's order in
     /// execute_cmd.c: functions have already been dispatched by the
     /// caller (a function named like a builtin shadows it, help word
-    /// and all), a restricted refusal and the `enable -n` external
-    /// fall-through above have already won, and a loadable
-    /// (`enable -f`) builtin — which GNU's find_shell_builtin also
-    /// prefers over the static table — has already run. What remains
-    /// is a static builtin call, and for that call
+    /// and all), and a restricted refusal and the `enable -n` external
+    /// fall-through above have already won. What remains is a static
+    /// builtin call, and for that call
     /// `help_opt_requested` replays the exact scan GNU's
     /// internal_getopt / CHECK_HELPOPT would have run inside the
     /// builtin: on a help word the long help goes to the command's
@@ -278,6 +276,60 @@ impl Executor {
         }
     }
 
+    /// Authorize a simple command's builtin dispatch before any of its
+    /// preparation effects (temporary bindings, redirect probes, xtrace).
+    /// Functions are authorized at their call boundary and externals use the
+    /// actual PATH resolution at the spawn boundary; `cd`, `pushd`, `popd`,
+    /// `source` and `.` authorize their own resolved target (or stack
+    /// operation) immediately before their effect.
+    pub(in crate::executor) fn authorize_managed_simple_command(
+        &self,
+        cmd: &CommandNode,
+    ) -> Result<(), ExecuteError> {
+        if !crate::managed::active() {
+            return Ok(());
+        }
+        let Some(word) = cmd.words.first() else {
+            return Ok(());
+        };
+        if word.starts_with('%') {
+            return crate::managed::require(
+                crate::managed::Kind::Builtin,
+                "fg",
+                &cmd.words,
+                &self.shell_state.cwd,
+            );
+        }
+        if self.function_name_for_command_word(word).is_some()
+            && !(self.posix_mode_enabled() && is_posix_special_builtin(word))
+        {
+            return Ok(());
+        }
+        self.authorize_managed_builtin(word, &cmd.words[1..])
+    }
+
+    /// Authorize one resolved builtin invocation. The caller has already
+    /// decided that the name dispatches as a builtin on this path.
+    pub(in crate::executor) fn authorize_managed_builtin(
+        &self,
+        word: &str,
+        args: &[String],
+    ) -> Result<(), ExecuteError> {
+        if !crate::managed::active()
+            || matches!(word, "cd" | "pushd" | "popd" | "source" | ".")
+            || !is_shell_builtin_name(word)
+            || crate::builtins::enable::is_disabled(&self.shell_state.env_vars, word)
+        {
+            return Ok(());
+        }
+        crate::managed::require(
+            crate::managed::Kind::Builtin,
+            word,
+            args,
+            &self.shell_state.cwd,
+        )
+    }
+
     pub(super) fn execute_prepared_command(
         &mut self,
         cmd: &CommandNode,
@@ -324,12 +376,6 @@ impl Executor {
         if crate::builtins::enable::is_disabled(&self.shell_state.env_vars, word) {
             return self.execute_external(cmd);
         }
-        // GNU find_shell_builtin sees dynamically loaded entries in
-        // shell_builtins (enable.def:449-466), so a loadable builtin
-        // shadows the compiled table exactly like a static one.
-        if self.execute_dynamic_builtin_command(cmd, word)? {
-            return Ok(());
-        }
         if self.builtin_help_gate(cmd, word)? {
             return Ok(());
         }
@@ -337,42 +383,6 @@ impl Executor {
             return result;
         }
         self.execute_late_builtin_command(cmd, word)
-    }
-
-    /// Run NAME if it was installed by `enable -f`.  The plugin receives
-    /// GNU's `WORD_LIST` of arguments (no command word) and returns the
-    /// builtin status directly (`sh_builtin_func_t`, general.h:240).
-    pub(in crate::executor) fn execute_dynamic_builtin_command(
-        &mut self,
-        cmd: &CommandNode,
-        word: &str,
-    ) -> Result<bool, ExecuteError> {
-        if !crate::builtins::dynamic::is_loaded(word) {
-            return Ok(false);
-        }
-        // rubash#2397: execute_cmd.c:4810-4813 roll, same as the static
-        // primary/late slots.
-        self.note_builtin_dispatch(Self::builtin_dispatch_class(word));
-        // GNU runs the builtin's redirections before its function and lets
-        // it write to those descriptors.  The plugin writes through libc,
-        // so its fd 1/2 bytes are captured and replayed through the same
-        // buffered router every in-process builtin uses (redirects,
-        // command substitution, pipeline stages).
-        // execute_cmd.c:5097 passes `words->next` — arguments only.
-        let args = cmd.words.get(1..).unwrap_or(&[]);
-        let Some(output) = crate::builtins::dynamic::call_captured(word, args) else {
-            self.exit_code = 1;
-            return Ok(true);
-        };
-        // execute_cmd.c:4881 EX_DISKFALLBACK: the builtin declined and
-        // asks the shell to run the disk command of the same name.
-        if output.status == 262 {
-            self.execute_external(cmd)?;
-            return Ok(true);
-        }
-        self.exit_code = crate::builtins::dynamic::normalize_builtin_status(output.status);
-        self.write_buffered_builtin_output(cmd, &output.stdout, &output.stderr)?;
-        Ok(true)
     }
 }
 

@@ -23,6 +23,7 @@ pub mod invocation;
 pub mod jobs;
 pub mod lexer;
 pub mod locale;
+pub mod managed;
 pub mod parser;
 pub mod platform;
 pub mod posix_errors;

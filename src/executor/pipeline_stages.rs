@@ -1727,10 +1727,19 @@ impl Executor {
                     return Ok(self.dead_member_stage_result(diagnostic, String::new(), 127));
                 }
                 if !is_closed_redirect_target(&target) && redirect_target_fd(&target).is_none() {
-                    if let Ok(file) =
-                        self.create_redirect_output_for(Some(redirect), &target, redirect.clobber)
-                    {
-                        let _ = file.write_all(diagnostic.as_bytes());
+                    match self.open_command_output_file(
+                        command,
+                        redirect,
+                        &target,
+                        redirect.clobber,
+                    ) {
+                        Ok(file) => {
+                            let _ = file.write_all(diagnostic.as_bytes());
+                        }
+                        Err(_) if crate::managed::denied() => {
+                            return Err(ExecuteError::HostCancelled);
+                        }
+                        Err(_) => {}
                     }
                     // rubash#1571: the diagnostic was just delivered
                     // through the element's own open of the target. The
@@ -1749,13 +1758,14 @@ impl Executor {
             } else if let Some(redirect) = &command.redirect_err_append {
                 let target = self.expand_redirect_target(redirect);
                 if !is_closed_redirect_target(&target) && redirect_target_fd(&target).is_none() {
-                    if let Ok(mut file) =
-                        open_redirect_append(&self.session_path(shell_path_to_windows(
-                            &target,
-                            &self.shell_state.env_vars,
-                        )))
-                    {
-                        let _ = file.write_all(diagnostic.as_bytes());
+                    match self.open_command_append_target(command, redirect, &target) {
+                        Ok(file) => {
+                            let _ = file.write_all(diagnostic.as_bytes());
+                        }
+                        Err(_) if crate::managed::denied() => {
+                            return Err(ExecuteError::HostCancelled);
+                        }
+                        Err(_) => {}
                     }
                     // rubash#1571: same direct delivery as above.
                     self.pipeline_stage_fds_pre_wired.set(true);
@@ -1774,6 +1784,21 @@ impl Executor {
             // through expand_word.
             .map(|word| super::execution_misc::restore_command_substitution_output(&word))
             .collect();
+        if crate::managed::active() {
+            let target = if program.is_absolute() {
+                program.clone()
+            } else {
+                self.shell_state.cwd.join(&program)
+            };
+            if !crate::managed::authorize(
+                crate::managed::Kind::External,
+                &target.to_string_lossy(),
+                &args,
+                &self.shell_state.cwd,
+            ) {
+                return Err(ExecuteError::HostCancelled);
+            }
+        }
         // GNU execute_cmd.c:6139-6233 (shell_execve): a file the OS cannot
         // exec natively is classified by its first bytes before the
         // shell-script fallback: an unresolvable #! interpreter is refused
@@ -1945,6 +1970,9 @@ impl Executor {
             }
         }
         self.restore_composition_binds(composition_undo);
+        if crate::managed::active() {
+            self.managed_guard_cleared_command_environment(&process)?;
+        }
         // rubash#3456: a fatal arithmetic error in the prefix was already
         // diagnosed once by the composition above (and the stage status
         // folds to 1); GNU discards the whole element, so the child must
@@ -2134,12 +2162,19 @@ impl Executor {
                         if !is_closed_redirect_target(&target)
                             && redirect_target_fd(&target).is_none()
                         {
-                            if let Ok(file) = self.create_redirect_output_for(
-                                Some(redirect),
+                            match self.open_command_output_file(
+                                command,
+                                redirect,
                                 &target,
                                 redirect.clobber,
                             ) {
-                                process.stderr(Stdio::from(file));
+                                Ok(file) => {
+                                    process.stderr(Stdio::from(file));
+                                }
+                                Err(_) if crate::managed::denied() => {
+                                    return Err(ExecuteError::HostCancelled);
+                                }
+                                Err(_) => {}
                             }
                         }
                     } else if let Some(redirect) = &command.redirect_err_append {
@@ -2147,10 +2182,14 @@ impl Executor {
                         if !is_closed_redirect_target(&target)
                             && redirect_target_fd(&target).is_none()
                         {
-                            if let Ok(file) = open_redirect_append(&self.session_path(
-                                shell_path_to_windows(&target, &self.shell_state.env_vars),
-                            )) {
-                                process.stderr(Stdio::from(file));
+                            match self.open_command_append_target(command, redirect, &target) {
+                                Ok(file) => {
+                                    process.stderr(Stdio::from(file));
+                                }
+                                Err(_) if crate::managed::denied() => {
+                                    return Err(ExecuteError::HostCancelled);
+                                }
+                                Err(_) => {}
                             }
                         }
                     }

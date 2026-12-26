@@ -19,6 +19,32 @@ impl Executor {
         spawn_plan: &ProcsubSpawnPlan,
         live: ProcsubLiveStdio,
     ) -> Result<(), ExecuteError> {
+        if crate::managed::active() {
+            let ast = crate::executor::command_substitution::parse_procsub_body(self, body);
+            if ast.commands.is_empty() {
+                return Ok(());
+            }
+            let mut subshell = self.command_substitution_executor();
+            let _hashed_fork =
+                crate::executor::path::hashed_cache_fork_guard(&self.shell_state.env_vars);
+            crate::builtins::trap::reset_for_subshell_child(&mut subshell.shell_state.env_vars);
+            let text = crate::executor::substitution_metadata::bytes_to_shell_text(&input);
+            subshell.set_fd_input_text(0, text.clone(), false);
+            subshell
+                .shell_state
+                .env_vars
+                .insert(FUNCTION_STDIN.to_string(), text);
+            subshell
+                .shell_state
+                .env_vars
+                .insert(FUNCTION_STDIN_OFFSET.to_string(), "0".to_string());
+            subshell.shell_state.job_control.set(false);
+            match subshell.execute_ast(&ast) {
+                Err(ExecuteError::HostCancelled) => return Err(ExecuteError::HostCancelled),
+                _ => {}
+            }
+            return Ok(());
+        }
         let exe = test_rubash_binary_from_env()
             .or_else(test_rubash_binary_from_current_exe)
             .or_else(|| std::env::current_exe().ok())

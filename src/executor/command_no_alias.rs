@@ -51,13 +51,7 @@ impl Executor {
         if crate::builtins::enable::is_disabled(&self.shell_state.env_vars, word) {
             return self.execute_external(cmd);
         }
-
-        // `command` suppresses functions and aliases, not builtins; a
-        // loadable builtin is in GNU's shell_builtins table, so it runs
-        // here too.
-        if self.execute_dynamic_builtin_command(cmd, word)? {
-            return Ok(());
-        }
+        self.authorize_managed_builtin(word, &cmd.words[1..])?;
 
         // rubash#3339: the named builtin's own CHECK_HELPOPT /
         // CASE_HELPOPT — `command cd --help` is cd's long help with
@@ -69,9 +63,8 @@ impl Executor {
         // builtins/command.def:141). The decision is the shared
         // `help_opt_requested` scan; the text rides `cmd`, which
         // carries the outer command's redirections. The gate sits
-        // after the disabled fall-through and the loadable dispatch
-        // above, mirroring the funnel's order (a disabled target
-        // falls to the PATH lookup; a loadable runs first).
+        // after the disabled fall-through above, mirroring the funnel's
+        // order (a disabled target falls to the PATH lookup).
         //
         // rubash#3414: the gate exits through the shared
         // `apply_builtin_help`, not an inline print. GNU runs the

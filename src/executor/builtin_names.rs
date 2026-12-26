@@ -50,11 +50,8 @@ pub fn builtin_names() -> &'static [&'static str] {
 }
 
 pub(in crate::executor) fn is_shell_builtin_name(name: &str) -> bool {
-    // The compiled table plus process-global `enable -f` builtins.  GNU
-    // keeps both in shell_builtins, so tempenv binding and command
-    // resolution treat a loadable builtin exactly like a static one.
-    // Stage-2 ④ Phase 2: the static half reads the DERIVED table (D1).
-    super::builtin_table::is_table_builtin_name(name) || crate::builtins::dynamic::is_loaded(name)
+    // The compiled static table is authoritative; dynamic loading is removed.
+    super::builtin_table::is_table_builtin_name(name)
 }
 
 #[cfg(test)]

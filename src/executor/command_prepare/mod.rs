@@ -300,6 +300,7 @@ impl Executor {
         // builtin shadow, redirections, tempenv, pipes/background) on the
         // full path; admission failure only costs speed (rubash#117).
         if bare_colon_command_is_fast(cmd)
+            && !crate::managed::active()
             && self.aliases_inactive()
             && !self.shell_state.env_vars.shell_option_enabled("xtrace")
             && !crate::builtins::enable::is_disabled(&self.shell_state.env_vars, ":")
@@ -5513,6 +5514,19 @@ impl Executor {
                 Ok(materialized) => materialized,
                 Err(error) => return Some(Err(error)),
             };
+        if crate::managed::active()
+            && !crate::managed::authorize(
+                crate::managed::Kind::Function,
+                &function_name,
+                &materialized_cmd.words[1..],
+                &self.shell_state.cwd,
+            )
+        {
+            let _ = self.finish_process_substitutions(process_substitution_files);
+            let _ =
+                self.finish_assignment_output_process_substitutions_for_command(&materialized_cmd);
+            return Some(Err(ExecuteError::HostCancelled));
+        }
         // GNU applies one do_redirections list for every simple command
         // (redir.c:246) — builtin, external or function alike — so the
         // dup/file validation gate must run on the function fast path too.
@@ -5708,7 +5722,7 @@ impl Executor {
         // rubash#2397: execute_cmd.c:4810-4813 — a function dispatch
         // rolls this/last with this = NULL (the `Other` projection).
         self.note_builtin_dispatch(crate::shell::BuiltinDispatchClass::Other);
-        let result = self.execute_function(
+        let result = self.execute_function_authorized(
             &function_name,
             &materialized_cmd.words[1..],
             &materialized_cmd,

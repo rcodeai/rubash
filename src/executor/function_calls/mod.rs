@@ -366,6 +366,26 @@ impl Executor {
         args: &[String],
         call_cmd: &CommandNode,
     ) -> Result<(), ExecuteError> {
+        crate::managed::require(
+            crate::managed::Kind::Function,
+            name,
+            args,
+            &self.shell_state.cwd,
+        )?;
+        self.execute_function_authorized(name, args, call_cmd)
+    }
+
+    /// Run a function whose managed authorization was already decided by the
+    /// caller before it began preparing the invocation's effects.
+    pub(in crate::executor) fn execute_function_authorized(
+        &mut self,
+        name: &str,
+        args: &[String],
+        call_cmd: &CommandNode,
+    ) -> Result<(), ExecuteError> {
+        if crate::managed::denied() {
+            return Err(ExecuteError::HostCancelled);
+        }
         // rubash#815 profiler: the function entry/exit seam (GNU
         // execute_cmd.c:5200 execute_function). The Drop guard attributes
         // every exit form — normal return, `return`, `exit`, and the

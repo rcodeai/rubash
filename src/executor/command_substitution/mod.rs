@@ -479,6 +479,11 @@ impl Executor {
             self.last_command_substitution_status.set(Some(0));
             return String::new();
         }
+        if crate::managed::active() {
+            return self
+                .command_list_substitution_output(source, context, raw_source)
+                .unwrap_or_default();
+        }
         // NOTE: an earlier revision stripped a leading `eval ` here and ran
         // the remainder as a plain command. That breaks eval semantics for
         // multi-word strings: `x=$(eval "echo hi")` must re-parse the string
@@ -2649,6 +2654,15 @@ impl Executor {
             // stdin dups. A failed fresh open falls through to the stream
             // serve, as the alias open does for an unlinked target.
             if let Some(path) = self.fd_alias_reopen_path(fd) {
+                if !crate::managed::authorize(
+                    crate::managed::Kind::Redirect,
+                    &path.to_string_lossy(),
+                    &["<".to_string()],
+                    &self.shell_state.cwd,
+                ) {
+                    self.last_command_substitution_status.set(Some(1));
+                    return String::new();
+                }
                 if let Ok(content) = fs::read(&path) {
                     return self.comsub_quickread_bytes_output(&content);
                 }
@@ -2775,6 +2789,15 @@ impl Executor {
         } else {
             self.shell_state.cwd.join(&read_path)
         };
+        if !crate::managed::authorize(
+            crate::managed::Kind::Redirect,
+            &read_path.to_string_lossy(),
+            &["<".to_string()],
+            &self.shell_state.cwd,
+        ) {
+            self.last_command_substitution_status.set(Some(1));
+            return String::new();
+        }
         // Windows only: its open of a directory fails "Permission
         // denied". On unix the open succeeds and the read fails EISDIR
         // (mapped below), and a directory that cannot be opened reports

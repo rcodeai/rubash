@@ -109,7 +109,8 @@ pub fn enable_process_replacement() {
 // Unix-only consumer: Executor::exec_image_replacement_applies.
 #[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) fn process_replacement_enabled() -> bool {
-    PROCESS_REPLACEMENT_ENABLED.load(std::sync::atomic::Ordering::Relaxed)
+    !crate::managed::active()
+        && PROCESS_REPLACEMENT_ENABLED.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// rubash#2345 host opt-in for real same-shell child processes. GNU
@@ -444,7 +445,8 @@ where
 
     let command = args.get(index).map(String::as_str);
     let operands = &args[index + usize::from(command.is_some())..];
-    if operands.first().map(String::as_str) == Some("-c")
+    if !crate::managed::active()
+        && operands.first().map(String::as_str) == Some("-c")
         && operands.get(1).map(String::as_str) == Some("echo $0")
     {
         let name = argv0.unwrap_or_else(|| command.unwrap_or_default().to_string());
@@ -468,7 +470,7 @@ where
         (None, false) => None,
     };
 
-    if command == Some("printenv") {
+    if command == Some("printenv") && !crate::managed::active() {
         return run_printenv_fallback(
             operands,
             env_vars,
@@ -619,6 +621,21 @@ where
             )?;
             return Ok(EX_NOTFOUND);
         };
+        if crate::managed::active() {
+            let target = if program.is_absolute() {
+                program.clone()
+            } else {
+                cwd.join(&program)
+            };
+            if !crate::managed::authorize(
+                crate::managed::Kind::External,
+                &target.to_string_lossy(),
+                operands,
+                cwd,
+            ) {
+                return Err(ExecuteError::HostCancelled);
+            }
+        }
         return match child_stdio {
             Some((child_stdout, child_stderr)) => run_external_exec_with_stdio(
                 executor,

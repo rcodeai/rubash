@@ -962,6 +962,9 @@ impl Executor {
         &self,
         words: &[String],
     ) -> Option<String> {
+        if crate::managed::active() {
+            return None;
+        }
         words.first()?;
         let stdio = self.command_substitution_words_and_stdio(words)?;
         // The front face's claim keys are the registry's COMSUB_FRONT

@@ -656,6 +656,27 @@ impl Executor {
         // and a pure inline fast-path arm (`echo`/`printf`/`tr`/...) is
         // confirmed as a builtin when the stage returns.
         let _profiler_stage = super::profiler::enter_prepared_command(name);
+        if crate::managed::active() {
+            if let Some(output) =
+                self.execute_function_pipeline_stage(command, input, live_stdin)?
+            {
+                return Ok(Some(output));
+            }
+            if let Some(output) = self.execute_builtin_pipeline_stage(
+                command,
+                input,
+                streaming_stdin,
+                live_stdin,
+            )? {
+                return Ok(Some(output));
+            }
+            return self.execute_external_pipeline_stage(
+                command,
+                input,
+                stdin_inherit,
+                Some(&mut stage_preopened),
+            );
+        }
         // GNU findcmd.c search_for_command: a slash-free external name
         // runs only when it resolves — with PATH unset nothing resolves
         // (rubash#1126), and a set PATH holding no such command fails

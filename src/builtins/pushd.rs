@@ -13,6 +13,7 @@ pub(crate) use stack::{
 
 use crate::executor::builtin_diag::Diag;
 use crate::executor::builtin_table::BuiltinRow;
+use crate::executor::ExecuteError;
 use chdir_and_index::{
     bindpwd_write, dirs_display_index, physical_cwd_for, popd_chdir, probe_stack_dir, pushd_error,
     DirsIndex, PopdChdir,
@@ -23,7 +24,48 @@ use stack::{
 };
 use std::hash::BuildHasher;
 use std::io::{self, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+pub(super) fn authorize_raw(
+    name: &str,
+    args: &[&str],
+    cwd: &Path,
+) -> Result<(), ExecuteError> {
+    if !crate::managed::active() {
+        return Ok(());
+    }
+    let owned: Vec<String> = args.iter().map(|arg| (*arg).to_string()).collect();
+    crate::managed::require(crate::managed::Kind::Builtin, name, &owned, cwd)
+}
+
+pub(super) fn authorize_resolved(
+    name: &str,
+    resolved: &Path,
+    cwd: &Path,
+) -> Result<(), ExecuteError> {
+    if !crate::managed::active() {
+        return Ok(());
+    }
+    let resolved = resolved.to_string_lossy();
+    authorize_resolved_word(name, resolved.as_ref(), cwd)
+}
+
+pub(super) fn authorize_resolved_word(
+    name: &str,
+    resolved: &str,
+    cwd: &Path,
+) -> Result<(), ExecuteError> {
+    if !crate::managed::active() {
+        return Ok(());
+    }
+    let resolved = resolved.to_string();
+    crate::managed::require(
+        crate::managed::Kind::Cwd,
+        name,
+        std::slice::from_ref(&resolved),
+        cwd,
+    )
+}
 
 const EXECUTION_SUCCESS: i32 = 0;
 const EXECUTION_FAILURE: i32 = 1;
@@ -85,7 +127,7 @@ pub fn execute_with_io<'a, I, W>(
     cwd: &mut PathBuf,
     diag: &mut Diag<'a>,
     stdout: &mut W,
-) -> io::Result<i32>
+) -> Result<i32, ExecuteError>
 where
     I: IntoIterator<Item = &'a str>,
     W: Write,
@@ -98,6 +140,9 @@ where
     // here, not in the scan. A `--help` anywhere else is a loop
     // operand (`dirs +1 --help` is `invalid number`).
     if row.help_entry && args.first().copied() == Some("--help") {
+        if matches!(builtin, StackBuiltin::Pushd | StackBuiltin::Popd) {
+            authorize_raw(row.name, &args, cwd)?;
+        }
         crate::builtins::help::print_builtin_help(row.name, stdout)?;
         return Ok(EX_USAGE);
     }
@@ -225,13 +270,20 @@ where
             // usage diagnostic, EXECUTION_FAILURE for pushd_error).
             let operand = match parse_pushd_operand(&args, stack.len() - 1, diag) {
                 ParseOutcome::Ok(operand) => operand,
-                ParseOutcome::Usage => return Ok(EX_USAGE),
-                ParseOutcome::Failed => return Ok(EXECUTION_FAILURE),
+                ParseOutcome::Usage => {
+                    authorize_raw("pushd", &args, cwd)?;
+                    return Ok(EX_USAGE);
+                }
+                ParseOutcome::Failed => {
+                    authorize_raw("pushd", &args, cwd)?;
+                    return Ok(EXECUTION_FAILURE);
+                }
             };
 
             match operand {
                 PushdOperand::Swap => {
                     if stack.len() < 2 {
+                        authorize_raw("pushd", &args, cwd)?;
                         diag.free(format_args!("no other directory"));
                         return Ok(EXECUTION_FAILURE);
                     }
@@ -247,8 +299,7 @@ where
                         .get("PWD")
                         .cloned()
                         .unwrap_or_else(|| "/".to_string());
-                    stack.swap(0, 1);
-                    let new_pwd = stack[0].clone();
+                    let new_pwd = stack[1].clone();
                     // G-02: change_to_temp's chdir moves the session
                     // cwd field; it stands even if bindpwd fails.
                     // rubash#3788: GNU's change_to_temp runs
@@ -257,8 +308,14 @@ where
                     // list stays swapped, no dirs print) instead of
                     // moving.
                     match probe_stack_dir(&new_pwd, env_vars, cwd) {
-                        Ok(physical) => *cwd = physical,
+                        Ok(physical) => {
+                            authorize_resolved("pushd", &physical, cwd.as_path())?;
+                            stack.swap(0, 1);
+                            *cwd = physical;
+                        }
                         Err(error) => {
+                            authorize_raw("pushd", &args, cwd)?;
+                            stack.swap(0, 1);
                             diag.free(format_args!(
                                 "{new_pwd}: {}",
                                 crate::posix_errors::message(&error)
@@ -278,12 +335,14 @@ where
                     // left (`pushd -n`, `pushd -n --`) are a silent success —
                     // the stack is untouched and nothing prints.
                     // rubash#859, #896.
+                    authorize_raw("pushd", &args, cwd)?;
                     return Ok(EXECUTION_SUCCESS);
                 }
                 PushdOperand::TooManyArgs => {
                     // GNU cd.def:326-330 CD_COMPLAINS via pushd.def:298, whose
                     // non-zero verdict pushd maps to EXECUTION_FAILURE
                     // (:310-315): the message only, no usage line, rc 1.
+                    authorize_raw("pushd", &args, cwd)?;
                     diag.free(format_args!("too many arguments"));
                     return Ok(EXECUTION_FAILURE);
                 }
@@ -301,6 +360,7 @@ where
                         // `[d2, d1, d0, W]` into `[d2, d0, W, d2]`
                         // (rubash#2937). The old code skipped the
                         // rotation entirely.
+                        authorize_raw("pushd", &args, cwd)?;
                         let old_pwd = stack[0].clone();
                         stack.rotate_left(num);
                         stack[0] = old_pwd;
@@ -320,8 +380,7 @@ where
                         .get("PWD")
                         .cloned()
                         .unwrap_or_else(|| "/".to_string());
-                    stack.rotate_left(num);
-                    let new_pwd = stack[0].clone();
+                    let new_pwd = stack[num].clone();
                     // G-02: the rotation's chdir moves the session cwd
                     // field; it stands even if bindpwd fails.
                     // rubash#3788: GNU's change_to_temp runs
@@ -330,8 +389,14 @@ where
                     // list stays rotated, no dirs print) instead of
                     // moving.
                     match probe_stack_dir(&new_pwd, env_vars, cwd) {
-                        Ok(physical) => *cwd = physical,
+                        Ok(physical) => {
+                            authorize_resolved("pushd", &physical, cwd.as_path())?;
+                            stack.rotate_left(num);
+                            *cwd = physical;
+                        }
                         Err(error) => {
+                            authorize_raw("pushd", &args, cwd)?;
+                            stack.rotate_left(num);
                             diag.free(format_args!(
                                 "{new_pwd}: {}",
                                 crate::posix_errors::message(&error)
@@ -355,6 +420,7 @@ where
                     // executing builtin. (`HOME=; pushd ~` used to silently
                     // succeed as a no-op, rubash#754 family.)
                     if dir.is_empty() && !no_cd {
+                        authorize_raw("pushd", &args, cwd)?;
                         diag.free(format_args!("null directory"));
                         return Ok(EXECUTION_FAILURE);
                     }
@@ -377,8 +443,12 @@ where
                     // too (cd.def:427), e.g. `pushd: /gone: No such file...`.
                     // With -n the word stays a raw push (`pushd -n -`
                     // stores "-"), never an OLDPWD lookup.
+                    let mut oldpwd_announce: Option<String> = None;
+                    let mut announce_resolved = false;
+                    let mut verbatim_announce: Option<String> = None;
                     let resolved_dir = if dir == "-" && !no_cd {
                         let Some(oldpwd) = env_vars.get("OLDPWD").cloned() else {
+                            authorize_raw("pushd", &args, cwd)?;
                             diag.free(format_args!("OLDPWD not set"));
                             return Ok(EXECUTION_FAILURE);
                         };
@@ -399,13 +469,14 @@ where
                             normalize_stack_dir(&oldpwd, env_vars, cwd)
                         };
                         if !logical_dir_exists(&resolved, env_vars) {
+                            authorize_raw("pushd", &args, cwd)?;
                             diag.free(format_args!(
                                 "{oldpwd}: {}",
                                 dir_operand_error_text(&resolved, env_vars)
                             ));
                             return Ok(EXECUTION_FAILURE);
                         }
-                        writeln!(stdout, "{oldpwd}")?;
+                        oldpwd_announce = Some(oldpwd);
                         resolved
                     // pushd.def:301: with -n, cd_builtin is never called and
                     // `add_dirstack_element (savestring (list->word->word))`
@@ -428,8 +499,6 @@ where
                         // runs before dirs_builtin): a non-empty CDPATH
                         // unit echoes the found directory, cdable_vars
                         // echoes the variable's raw value.
-                        let mut verbatim_announce: Option<String> = None;
-                        let mut announce_resolved = false;
                         let effective = match crate::builtins::cd::resolve_search_operand(
                             &dir, env_vars, cwd,
                         ) {
@@ -448,17 +517,12 @@ where
                         };
                         let resolved = normalize_stack_dir(&effective, env_vars, cwd);
                         if !logical_dir_exists(&resolved, env_vars) {
+                            authorize_raw("pushd", &args, cwd)?;
                             diag.free(format_args!(
                                 "{dir}: {}",
                                 dir_operand_error_text(&resolved, env_vars)
                             ));
                             return Ok(EXECUTION_FAILURE);
-                        }
-                        if announce_resolved {
-                            writeln!(stdout, "{resolved}")?;
-                        }
-                        if let Some(value) = &verbatim_announce {
-                            writeln!(stdout, "{value}")?;
                         }
                         resolved
                     };
@@ -467,12 +531,27 @@ where
                         .cloned()
                         .or_else(|| env_vars.get("PWD").cloned())
                         .unwrap_or_else(|| "/".to_string());
-                    if stack.is_empty() {
-                        stack.push(old_pwd.clone());
-                    }
-                    if no_cd && !stack.is_empty() {
+                    if no_cd {
+                        authorize_raw("pushd", &args, cwd)?;
+                        if stack.is_empty() {
+                            stack.push(old_pwd);
+                        }
                         stack.insert(1, resolved_dir);
                     } else {
+                        let physical = physical_cwd_for(&resolved_dir, env_vars, cwd);
+                        authorize_resolved("pushd", &physical, cwd.as_path())?;
+                        if stack.is_empty() {
+                            stack.push(old_pwd.clone());
+                        }
+                        if let Some(oldpwd) = oldpwd_announce {
+                            writeln!(stdout, "{oldpwd}")?;
+                        }
+                        if announce_resolved {
+                            writeln!(stdout, "{resolved_dir}")?;
+                        }
+                        if let Some(value) = &verbatim_announce {
+                            writeln!(stdout, "{value}")?;
+                        }
                         // pushd.def:296-316: cd_builtin runs BEFORE
                         // add_dirstack_element, so a bindpwd readonly failure
                         // (cd.def:136-175) is the whole command's verdict:
@@ -481,7 +560,7 @@ where
                         // moved to the operand — so the display's cwd slot
                         // follows it, the same verdict popd inherits.
                         // G-02: that chdir is the session cwd field move.
-                        *cwd = physical_cwd_for(&resolved_dir, env_vars, cwd);
+                        *cwd = physical;
                         if bindpwd_write(env_vars, &old_pwd, &resolved_dir, diag) {
                             if stack.is_empty() {
                                 stack.push(resolved_dir);
@@ -506,8 +585,14 @@ where
             // outcome only carries the status it implies.
             let operand = match parse_popd_operand(&args, stack.len() - 1, diag) {
                 ParseOutcome::Ok(operand) => operand,
-                ParseOutcome::Usage => return Ok(EX_USAGE),
-                ParseOutcome::Failed => return Ok(EXECUTION_FAILURE),
+                ParseOutcome::Usage => {
+                    authorize_raw("popd", &args, cwd)?;
+                    return Ok(EX_USAGE);
+                }
+                ParseOutcome::Failed => {
+                    authorize_raw("popd", &args, cwd)?;
+                    return Ok(EXECUTION_FAILURE);
+                }
             };
 
             // GNU pushd.def:383-391 resolves every ±N operand to one array
@@ -528,12 +613,14 @@ where
 
             if index == 0 {
                 if stack.len() <= 1 {
+                    authorize_raw("popd", &args, cwd)?;
                     diag.free(format_args!("directory stack empty"));
                     return Ok(EXECUTION_FAILURE);
                 }
                 // With -n the element is freed and nothing else happens
                 // (pushd.def:397: cd_to_string is skipped entirely).
                 if no_cd {
+                    authorize_raw("popd", &args, cwd)?;
                     stack.remove(1);
                     save_stack(env_vars, &stack);
                     write_display_stack(stdout, &stack, env_vars)?;
@@ -546,7 +633,7 @@ where
                 // its EXECUTION_FAILURE are the only effects (rubash#830;
                 // GNU bash 5.3.0 probes: rc 1, `dirs` still shows the entry).
                 let target = stack[1].clone();
-                let Some(chdir) = popd_chdir(&target, env_vars, cwd, diag)? else {
+                let Some(chdir) = popd_chdir(&target, &args, env_vars, cwd, diag)? else {
                     return Ok(EXECUTION_FAILURE);
                 };
                 let old_pwd = env_vars
@@ -594,6 +681,7 @@ where
             // Any other slot (pushd.def:404-421): the element is freed and
             // the remainder shifted; no chdir ever runs and PWD stays as it
             // was (GNU 5.3.0 probe: `popd +1` leaves pwd -P and $PWD alone).
+            authorize_raw("popd", &args, cwd)?;
             stack.remove(index);
             save_stack(env_vars, &stack);
             write_display_stack(stdout, &stack, env_vars)?;

@@ -2,6 +2,7 @@
 
 use crate::executor::builtin_diag::Diag;
 use crate::executor::types::READONLY_VARS;
+use crate::executor::ExecuteError;
 use crate::shell::var_table::VarTable;
 use std::hash::BuildHasher;
 use std::io;
@@ -200,13 +201,15 @@ pub(super) fn physical_cwd_for<S: BuildHasher>(
 /// failed (diagnostic already printed).
 pub(super) fn popd_chdir(
     target: &str,
+    raw_args: &[&str],
     env_vars: &mut VarTable,
     cwd: &mut PathBuf,
     diag: &mut Diag<'_>,
-) -> io::Result<Option<PopdChdir>> {
+) -> Result<Option<PopdChdir>, ExecuteError> {
     if target.is_empty() {
         // cd.def:331-336 judges an operand that expanded to "" before any
         // path work; through cd_to_string the prolog names popd.
+        super::authorize_raw("popd", raw_args, cwd.as_path())?;
         diag.free(format_args!("null directory"));
         return Ok(None);
     }
@@ -217,6 +220,7 @@ pub(super) fn popd_chdir(
         && !crate::executor::path::shell_root_configured(env_vars)
         && matches!(target, "/" | "/bin" | "/etc" | "/tmp" | "/usr")
     {
+        super::authorize_resolved_word("popd", target, cwd.as_path())?;
         return Ok(Some(PopdChdir::Bridged));
     }
     let native = crate::executor::path::shell_path_to_windows(target, env_vars);
@@ -235,12 +239,14 @@ pub(super) fn popd_chdir(
     // the search bit fails GNU's cd_to_string with EACCES.
     match crate::executor::path::probe_directory_for_chdir(&joined) {
         Ok(next_cwd) => {
+            super::authorize_resolved("popd", &next_cwd, cwd.as_path())?;
             *cwd = next_cwd;
             Ok(Some(PopdChdir::Real))
         }
         Err(error) => {
             // cd.def:427: builtin_error("%s: %s", dirname, strerror(e)) reports
             // the stored word, not the Windows-mapped path.
+            super::authorize_raw("popd", raw_args, cwd.as_path())?;
             diag.free(format_args!(
                 "{target}: {}",
                 crate::posix_errors::message(&error)
